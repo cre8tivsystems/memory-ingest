@@ -1,0 +1,167 @@
+[
+ {
+  "title": "Bakery name",
+  "create_time": 1700000000.5,
+  "update_time": 1700000040.1,
+  "conversation_id": "g-1",
+  "current_node": "a2",
+  "mapping": {
+   "root": {
+    "id": "root",
+    "message": null,
+    "parent": null,
+    "children": [
+     "sys"
+    ]
+   },
+   "sys": {
+    "id": "sys",
+    "message": {
+     "author": {
+      "role": "system"
+     },
+     "content": {
+      "content_type": "text",
+      "parts": [
+       ""
+      ]
+     },
+     "create_time": null
+    },
+    "parent": "root",
+    "children": [
+     "u1"
+    ]
+   },
+   "u1": {
+    "id": "u1",
+    "message": {
+     "author": {
+      "role": "user"
+     },
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "What's a good name for my bakery?"
+      ]
+     },
+     "create_time": 1700000000
+    },
+    "parent": "sys",
+    "children": [
+     "a1"
+    ]
+   },
+   "a1": {
+    "id": "a1",
+    "message": {
+     "author": {
+      "role": "assistant"
+     },
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "How about Rise & Shine?"
+      ]
+     },
+     "create_time": 1700000010
+    },
+    "parent": "u1",
+    "children": [
+     "u2old",
+     "u2new"
+    ]
+   },
+   "u2old": {
+    "id": "u2old",
+    "message": {
+     "author": {
+      "role": "user"
+     },
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "Something about sourdough (abandoned branch)"
+      ]
+     },
+     "create_time": 1700000020
+    },
+    "parent": "a1",
+    "children": []
+   },
+   "u2new": {
+    "id": "u2new",
+    "message": {
+     "author": {
+      "role": "user"
+     },
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "I'll call it Rise & Shine. It opens in May."
+      ]
+     },
+     "create_time": 1700000030
+    },
+    "parent": "a1",
+    "children": [
+     "t1"
+    ]
+   },
+   "t1": {
+    "id": "t1",
+    "message": {
+     "author": {
+      "role": "tool"
+     },
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "tool output"
+      ]
+     },
+     "create_time": 1700000031
+    },
+    "parent": "u2new",
+    "children": [
+     "a2"
+    ]
+   },
+   "a2": {
+    "id": "a2",
+    "message": {
+     "author": {
+      "role": "assistant"
+     },
+     "content": {
+      "content_type": "multimodal_text",
+      "parts": [
+       {
+        "content_type": "image_asset_pointer"
+       },
+       "Great choice!"
+      ]
+     },
+     "create_time": 1700000040
+    },
+    "parent": "t1",
+    "children": []
+   }
+  }
+ },
+ {
+  "title": "Empty",
+  "create_time": 1700000100,
+  "update_time": 1700000100,
+  "id": "g-2",
+  "current_node": "r",
+  "mapping": {
+   "r": {
+    "id": "r",
+    "message": null,
+    "parent": null,
+    "children": []
+   }
+  }
+ }
+]

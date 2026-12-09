@@ -1,0 +1,25 @@
+# Copy to memory-ingest.toml and edit. Keep API keys in environment variables
+# (LLM_API_KEY, MEMORY_API_KEY), not in this file.
+
+db = "./memory-ingest.db"
+
+[llm]
+# Any OpenAI-compatible server: Ollama, LM Studio, vLLM, llama.cpp, OpenAI, OpenRouter...
+base_url = "http://localhost:11434/v1"
+model = ""            # empty: use the first model the server lists
+temperature = 0.2
+max_tokens = 8000     # leave room for models that think before answering
+timeout = 300
+
+[extraction]
+subject = ""          # whose memories these are, e.g. "Alex"; used in the prompt
+max_memories = 12     # per model call
+chunk_chars = 48000   # longer conversations are split into overlapping chunks
+overlap_chars = 4000
+date_prefix = true    # start conversation memories with "[YYYY-MM-DD]"
+prompt_file = ""      # optional: your own prompt; may use {subject} and {max_memories}
+
+[destination]
+type = "mcp-memory-service"
+url = "http://localhost:8000"
+dedupe_threshold = 0.95   # skip a memory if the store already holds one this similar; 0 disables

@@ -1,0 +1,17 @@
+# Local state and personal data: never commit these
+*.db
+*.db-journal
+memory-ingest.toml
+review*.jsonl
+exports/
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/

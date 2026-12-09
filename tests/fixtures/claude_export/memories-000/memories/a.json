@@ -1,0 +1,24 @@
+{
+ "account_uuid": "a",
+ "conversations_memory": "**Work context**\n\nAlex is a platform engineer at Example Corp.\n\n**Preferences**\n\n- Prefers concise answers\n- Uses Linux on the desktop",
+ "project_memories": {
+  "p-1": "**Purpose & context**\n\nAlex runs a home lab with a QNAP NAS."
+ },
+ "memory_files": [
+  {
+   "path": "/profile.md",
+   "content": "---\nname: profile\ndescription: Who Alex is\nsources: [chat]\n---\n- [stated] Name: Alex Rivera\n- [stated] Lives in Portland [s:abc]\nSome prose line that is not a bullet\n",
+   "updated_at": "2025-05-01T00:00:00Z"
+  },
+  {
+   "path": "/projects/p-1/overview.md",
+   "content": "---\nname: overview\ndescription: Home lab overview\n---\n- [stated] Runs Home Assistant in Docker (for=code)\n- [stated] api_key = sk-THISISNOTAREALKEY12345678\n",
+   "updated_at": "2025-05-02T00:00:00Z"
+  },
+  {
+   "path": "/people/sam.md",
+   "content": "---\nname: sam\ndescription: Sam, Alex's brother\n---\n- [stated] Sam helps with the [[home-lab]]\n",
+   "updated_at": "2025-05-03T00:00:00Z"
+  }
+ ]
+}

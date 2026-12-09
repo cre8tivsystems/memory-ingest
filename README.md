@@ -1,0 +1,135 @@
+# memory-ingest
+
+Turn your AI chat history into long-term memory that every assistant you use can share.
+
+`memory-ingest` reads exports from Claude, ChatGPT and Claude Code, uses an LLM **you choose**
+(local or hosted) to pull out the durable facts, decisions and preferences, lets you **review
+them**, and then writes the approved ones to a memory server such as
+[mcp-memory-service](https://github.com/doobidoo/mcp-memory-service). Any MCP client
+(Claude Desktop, Claude Code, ChatGPT, Open WebUI, Codex...) connected to that server can then
+use them.
+
+```
+export folder ──► source adapter ──► LLM extraction ──► review queue ──► memory server
+ (Claude,          (conversations,     (your model,        (approve,        (mcp-memory-service,
+  ChatGPT,          saved memories)     chunked, credential  edit, reject)    more to come)
+  Claude Code)                          filter)
+```
+
+> **Status: early (0.1).** The command-line tool works end to end. A web interface and a
+> Docker image are next: see the [roadmap](#roadmap).
+
+## Why
+
+- **Bring your own model.** Any OpenAI-compatible endpoint: Ollama, LM Studio, vLLM,
+  llama.cpp, OpenAI, OpenRouter. Your conversations can stay on your own hardware.
+- **Nothing is written until you approve it.** Extraction fills a review queue; you approve,
+  edit or reject before anything reaches your memory store.
+- **Safe to re-run.** Progress is saved after every conversation. Interrupt it, change
+  models, add a newer export: finished work is skipped and failures are retried.
+- **Duplicate-aware.** Before writing, each memory is checked against what the store already
+  holds.
+- **Credentials stay out.** Anything that looks like an API key, token, password or card
+  number is dropped, whatever the model returns.
+
+## Supported sources
+
+| Source | What to point it at | Notes |
+|---|---|---|
+| Claude.ai export | the unzipped export folder | Conversations, plus Claude's saved memory, which is imported directly with no LLM |
+| ChatGPT export | the unzipped folder or `conversations.json` | Follows the branch you ended on; edited-away branches are ignored |
+| Claude Code | `~/.claude/projects` or one project folder | Text you typed and Claude's replies; tool output and subagents are skipped |
+
+The format is detected automatically. Adding a source is one small class: see
+[`memory_ingest/sources`](memory_ingest/sources).
+
+## Quick start
+
+Requires Python 3.11+. The core has no third-party dependencies.
+
+```bash
+pip install git+https://github.com/cre8tivsystems/memory-ingest
+cp memory-ingest.example.toml memory-ingest.toml    # then edit
+export LLM_API_KEY=...          # if your model server needs one
+export MEMORY_API_KEY=...       # your memory server's API key
+
+memory-ingest check                                   # test both connections
+memory-ingest extract ~/Downloads/claude-export --limit 10 --subject "Alex"
+memory-ingest list                                    # read what it proposed
+memory-ingest extract ~/Downloads/claude-export       # the rest (resumes)
+memory-ingest approve --all                           # or by id, --tag, --origin
+memory-ingest load --dry-run
+memory-ingest load
+```
+
+On Windows PowerShell, set variables with `$env:LLM_API_KEY = "..."`; they last for that
+window only.
+
+## Reviewing
+
+`memory-ingest list` shows the queue; `memory-ingest export review.jsonl` writes it to a file
+you can read in an editor. Then:
+
+```bash
+memory-ingest approve 12 15 40            # specific candidates
+memory-ingest approve --tag stylevault    # everything pending with a tag
+memory-ingest approve --origin claude-export:memory-file   # all of Claude's saved memory
+memory-ingest reject 17 22
+memory-ingest approve --all --from-status failed            # retry failed loads
+```
+
+Each memory carries tags for its topic, its source and its month (`date:2025-06`), plus
+metadata pointing back to the conversation it came from.
+
+## Configuration
+
+Settings come from `memory-ingest.toml` (see
+[`memory-ingest.example.toml`](memory-ingest.example.toml)), overridden by environment
+variables, overridden by command-line flags.
+
+| Environment variable | Setting |
+|---|---|
+| `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | the extraction model |
+| `MEMORY_URL`, `MEMORY_API_KEY` (or `MCP_MEMORY_API_KEY`) | the memory server |
+| `MEMORY_INGEST_SUBJECT` | whose memories these are, used in the prompt |
+| `MEMORY_INGEST_DB` | the local state database (default `./memory-ingest.db`) |
+
+### Choosing a model
+
+Extraction is a judgment task: what is worth keeping, stated so it stands alone. Instruction
+following and reliable JSON matter more than context length; long conversations are split
+into chunks of about 12k tokens. Dense models in the 24–32B range do well on a 24–32 GB GPU.
+Try two models on the same `--limit 10` run (use a separate `--db` for each) and compare.
+
+To change what gets extracted, copy the prompt from
+[`pipeline/prompts.py`](memory_ingest/pipeline/prompts.py) to a file, edit it, and set
+`extraction.prompt_file`. It may use `{subject}` and `{max_memories}`.
+
+## Privacy
+
+`memory-ingest` sends conversation text to the LLM you configure and approved memories to the
+memory server you configure: nothing else, and no telemetry. Its state database holds the
+proposed memories, so keep it somewhere private; `.gitignore` excludes it.
+
+## Roadmap
+
+- [x] Pipeline and CLI: Claude, ChatGPT and Claude Code sources; mcp-memory-service destination
+- [ ] Web interface: settings with connection tests, sample and full runs with live
+      progress, a review queue, import
+- [ ] Docker image and compose example
+- [ ] Side-by-side model and prompt comparison
+- [ ] Watched folders and scheduled ingestion of new Claude Code sessions
+- [ ] More destinations: Mem0, Basic Memory, plain Markdown / Obsidian
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+Tests run against small synthetic exports in `tests/fixtures`; never commit real exports.
+
+## License
+
+[MIT](LICENSE)
