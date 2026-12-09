@@ -52,6 +52,39 @@ CREATE TABLE IF NOT EXISTS candidates (
     note TEXT                        -- why it was skipped or failed
 );
 CREATE INDEX IF NOT EXISTS candidates_status ON candidates(status);
+CREATE TABLE IF NOT EXISTS experiments (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    sample TEXT NOT NULL,            -- JSON list of conversation ids, in display order
+    params TEXT NOT NULL,            -- JSON: strategy, size, min_chars, seed
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS variants (
+    id INTEGER PRIMARY KEY,
+    experiment_id INTEGER NOT NULL REFERENCES experiments(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    overrides TEXT NOT NULL,         -- JSON {dotted setting: value}; may hold an API key
+    adopted_at TEXT
+);
+CREATE TABLE IF NOT EXISTS experiment_results (
+    id INTEGER PRIMARY KEY,
+    variant_id INTEGER NOT NULL REFERENCES variants(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL,
+    conversation_key TEXT NOT NULL,
+    title TEXT,
+    date TEXT,
+    chars INTEGER,
+    memories TEXT NOT NULL DEFAULT '[]',  -- JSON list of candidate dicts, each may carry "rating"
+    error TEXT,
+    seconds REAL,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    created_at TEXT NOT NULL,
+    UNIQUE (variant_id, conversation_id)
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,            -- "section.name", e.g. "llm.base_url"
     value TEXT NOT NULL              -- JSON
@@ -70,6 +103,7 @@ class Store:
         self.db = sqlite3.connect(self.path, timeout=30)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")  # the web app reads while a job writes
+        self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
 
     def close(self) -> None:

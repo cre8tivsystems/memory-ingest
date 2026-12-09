@@ -13,6 +13,7 @@
   <nav role="tablist" aria-label="Sections">
     <button role="tab" data-tab="run" aria-selected="true">Run</button>
     <button role="tab" data-tab="review">Review <span class="badge" id="pending-badge" hidden></span></button>
+    <button role="tab" data-tab="compare">Compare</button>
     <button role="tab" data-tab="load">Load</button>
     <button role="tab" data-tab="settings">Settings</button>
     <button role="tab" data-tab="history">History</button>
@@ -107,6 +108,78 @@
       <span class="muted small" id="page-info"></span>
       <div class="row"><button class="small secondary" id="prev">Previous</button><button class="small secondary" id="next">Next</button></div>
     </div>
+  </section>
+
+  <!-- ============================================================ COMPARE -->
+  <section id="tab-compare" role="tabpanel" hidden>
+    <div id="compare-list">
+      <h1>Compare models and prompts</h1>
+      <p class="lead">Run two or more variants over the same sample of conversations and read the results side
+        by side. Results stay here, apart from the review queue, until you adopt a variant.</p>
+
+      <form class="card" id="cmp-form" autocomplete="off">
+        <h2>New comparison</h2>
+        <div class="row wrap">
+          <label class="grow">Name <input name="name" placeholder="e.g. Qwen vs Gemma"></label>
+          <label class="grow">Export <select name="path" id="cmp-path"></select></label>
+        </div>
+        <div class="row wrap">
+          <label>Conversations <input name="sample_size" type="number" value="5" min="1" max="200"></label>
+          <label>Chosen <select name="strategy" id="cmp-strategy"></select></label>
+          <label>Skip shorter than (characters) <input name="min_chars" type="number" value="1000" min="0"></label>
+          <label id="cmp-seed-wrap" hidden>Seed <input name="seed" type="number" value="0" min="0"></label>
+        </div>
+        <h3>Variants</h3>
+        <p class="muted small">Each starts from your current Settings; fill in only what differs. Leave a field empty
+          to keep the setting.</p>
+        <div id="cmp-variants" class="variants"></div>
+        <div class="row">
+          <button type="button" class="secondary small" id="cmp-add">Add variant</button>
+          <span class="grow"></span>
+          <button type="submit" id="cmp-start">Start comparison</button>
+        </div>
+      </form>
+
+      <div class="card">
+        <h2>Comparisons</h2>
+        <table class="plain"><thead><tr><th>Name</th><th>Export</th><th>Variants</th><th>Progress</th><th>Created</th><th></th></tr></thead>
+          <tbody id="cmp-rows"></tbody></table>
+      </div>
+    </div>
+
+    <div id="compare-detail" hidden>
+      <p><a href="#compare" class="back">← All comparisons</a></p>
+      <div class="row between">
+        <div><h1 id="cmpd-title"></h1><p class="muted small" id="cmpd-meta"></p></div>
+        <div class="row">
+          <button class="secondary small" id="cmpd-resume" hidden>Resume / retry failed</button>
+          <button class="danger small" id="cmpd-stop" hidden>Stop</button>
+          <button class="secondary small" id="cmpd-delete">Delete</button>
+        </div>
+      </div>
+      <div class="card" id="cmpd-progress" hidden>
+        <div class="progress"><div id="cmpd-bar"></div></div>
+        <p class="muted small" id="cmpd-status"></p>
+      </div>
+      <div class="card scroll-x">
+        <h2>Summary</h2>
+        <table class="plain summary"><thead id="cmpd-sum-head"></thead><tbody id="cmpd-sum"></tbody></table>
+        <p class="muted small">“Only here”: memories no other variant found something similar to in the same
+          conversation. Mark memories Keep or Drop below to get a keep rate for each variant.</p>
+      </div>
+      <div id="cmpd-convs"></div>
+    </div>
+
+    <dialog id="adopt-dialog">
+      <form method="dialog">
+        <h2>Use variant <span id="adopt-label"></span></h2>
+        <label class="check"><input type="checkbox" id="adopt-settings" checked> Make its settings my defaults</label>
+        <label class="check"><input type="checkbox" id="adopt-results"> Send its memories from this comparison to the
+          review queue (memories marked Drop are left out), and skip these conversations in future runs</label>
+        <p class="muted small" id="adopt-note"></p>
+        <div class="row"><button value="cancel" class="secondary">Cancel</button><button value="ok" id="adopt-ok">Use it</button></div>
+      </form>
+    </dialog>
   </section>
 
   <!-- ============================================================ LOAD -->

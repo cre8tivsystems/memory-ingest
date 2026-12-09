@@ -18,7 +18,7 @@ export folder ──► source adapter ──► LLM extraction ──► review
 
 ![The review queue](docs/review.png)
 
-> **Status: early (0.2).** Works end to end from the web interface or the command line.
+> **Status: early (0.3).** Works end to end from the web interface or the command line.
 > See the [roadmap](#roadmap).
 
 ## Why
@@ -98,6 +98,37 @@ memory-ingest load
 On Windows PowerShell, set variables with `$env:LLM_API_KEY = "..."`; they last for that
 window only.
 
+## Comparing models and prompts
+
+Before a long run, check which model or prompt extracts the memories you actually want. In
+the web interface, **Compare** runs two to four variants over the same sample of
+conversations; each variant changes only what you fill in (model, server, API key,
+temperature, memories per call, prompt) and inherits the rest of your settings.
+
+- **Sample**: 1–200 conversations, evenly spread across your history, random (repeatable
+  with a seed), the most recent, or the longest. Very short conversations are skipped
+  because every variant finds nothing in them.
+- **Summary** per variant: memories found, per conversation, **only here** (memories no
+  other variant found anything similar to), average length, time, tokens, failures.
+- **Side by side**: every sampled conversation with each variant's memories next to the
+  others. Mark memories **Keep** or **Drop** to give each variant a keep rate.
+- **Use it**: make the winner's settings your defaults, and optionally send its memories
+  (minus the ones you dropped) to the review queue so those conversations are not
+  extracted again.
+
+Comparison results never reach the memory store unless you adopt them, and a stopped
+comparison resumes where it left off. From the command line:
+
+```bash
+memory-ingest compare ~/exports/claude --sample 5 \
+  --variant label=qwen,model=qwen3-32b \
+  --variant label=gemma,model=gemma-3-27b,prompt_file=my-prompt.txt \
+  --report comparison.md          # side-by-side Markdown report
+```
+
+A variant can also set `base_url`, `temperature` and `max_memories`, and take an API key
+from an environment variable with `api_key_env=NAME` (keys never go on the command line).
+
 ## Reviewing
 
 `memory-ingest list` shows the queue; `memory-ingest export review.jsonl` writes it to a file
@@ -163,7 +194,7 @@ come from its own page.
 - [x] Web interface: settings with connection tests, sample and full runs with live
       progress, a review queue, import
 - [x] Docker image (`ghcr.io/cre8tivsystems/memory-ingest`) and compose example
-- [ ] Side-by-side model and prompt comparison
+- [x] Side-by-side model and prompt comparison
 - [ ] Watched folders and scheduled ingestion of new Claude Code sessions
 - [ ] More destinations: Mem0, Basic Memory, plain Markdown / Obsidian
 

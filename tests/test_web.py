@@ -33,8 +33,11 @@ def make_client(llm=None, dest_url=None, **kw):
     def destination(s):
         return open_destination("mcp-memory-service", dest_url, s.destination.api_key)
 
-    app = create_app(llm_factory=lambda s: llm or FakeLLM({"Choosing a NAS": NAS}),
-                     destination_factory=destination if dest_url else None, **kw)
+    app = create_app(
+        llm_factory=lambda s: llm or FakeLLM({"Choosing a NAS": NAS}),
+        destination_factory=destination if dest_url else None,
+        **kw,
+    )
     return TestClient(app, base_url="http://localhost:8765"), app
 
 
@@ -69,8 +72,16 @@ def test_token_protects_everything_but_health(env):
 
 def test_settings_secrets_are_write_only_and_env_wins(env, monkeypatch):
     c, _ = make_client()
-    r = c.put("/api/settings", headers=H, json={"llm.base_url": "http://m/v1", "llm.api_key": "k-123",
-                                               "extraction.max_memories": "7", "extraction.date_prefix": False})
+    r = c.put(
+        "/api/settings",
+        headers=H,
+        json={
+            "llm.base_url": "http://m/v1",
+            "llm.api_key": "k-123",
+            "extraction.max_memories": "7",
+            "extraction.date_prefix": False,
+        },
+    )
     s = r.json()["settings"]
     assert s["llm.base_url"]["value"] == "http://m/v1"
     assert s["llm.api_key"] == {"value": "", "locked": False, "is_set": True}
@@ -120,8 +131,11 @@ def test_extract_review_and_load_end_to_end(env, memory_server):
     cid = found["items"][0]["id"]
     assert found["items"][0]["tags"] and found["items"][0]["title"] == "Choosing a NAS"
 
-    r = c.patch(f"/api/candidates/{cid}", headers=H, json={"content": "Alex runs a QNAP TS-464 for backups.",
-                                                             "tags": ["home-lab"], "status": "approved"})
+    r = c.patch(
+        f"/api/candidates/{cid}",
+        headers=H,
+        json={"content": "Alex runs a QNAP TS-464 for backups.", "tags": ["home-lab"], "status": "approved"},
+    )
     assert r.json()["status"] == "approved" and r.json()["content"].startswith("Alex runs")
     assert c.patch(f"/api/candidates/{cid}", headers=H, json={"memory_type": "bogus"}).status_code == 400
     assert c.patch(f"/api/candidates/{cid}", headers=H, json={"status": "loaded"}).status_code == 400
@@ -181,8 +195,12 @@ def test_settings_that_would_break_extraction_are_refused(env):
     r = c.put("/api/settings", headers=H, json={"extraction.chunk_chars": 3000})  # default overlap is 4000
     assert r.status_code == 400 and "overlap" in r.json()["detail"]
     assert c.get("/api/settings").json()["settings"]["extraction.chunk_chars"]["value"] == 48000  # nothing saved
-    assert c.put("/api/settings", headers=H, json={"extraction.chunk_chars": 3000,
-                                                   "extraction.overlap_chars": 500}).status_code == 200
+    assert (
+        c.put(
+            "/api/settings", headers=H, json={"extraction.chunk_chars": 3000, "extraction.overlap_chars": 500}
+        ).status_code
+        == 200
+    )
     r = c.put("/api/settings", headers=H, json={"extraction.prompt": "Bad {placeholder}"})
     assert r.status_code == 400 and "placeholder" in r.json()["detail"]
     assert c.put("/api/settings", headers=H, json={"destination.dedupe_threshold": 2}).status_code == 400
@@ -201,6 +219,7 @@ def test_connection_checks(env, memory_server):
 
 # ---------------------------------------------------------------- review fixes (PR #1)
 
+
 def test_dns_rebinding_is_refused(env):
     """A page served from evil.example whose DNS is re-pointed at 127.0.0.1 still sends
     Host: evil.example, so it must not be able to read or change anything."""
@@ -218,8 +237,12 @@ def test_dns_rebinding_is_refused(env):
     evil_origin = {**H, "Origin": "http://evil.example:8765"}
     r = local.put("/api/settings", headers=evil_origin, json={"extraction.subject": "x"})
     assert r.status_code == 403
-    assert local.put("/api/settings", headers={**H, "Origin": "http://localhost:8765"},
-                     json={"extraction.subject": "x"}).status_code == 200
+    assert (
+        local.put(
+            "/api/settings", headers={**H, "Origin": "http://localhost:8765"}, json={"extraction.subject": "x"}
+        ).status_code
+        == 200
+    )
 
 
 def test_extra_allowed_hosts(env, monkeypatch):
@@ -315,3 +338,124 @@ def test_offline_model_does_not_block_saved_memories_or_finished_exports(env):
     c.post("/api/jobs/extract", headers=H, json={"path": "claude-2026"})
     wait(app)
     assert c.get("/api/jobs/current").json()["job"]["status"] == "done" and calls == []
+
+
+# ---------------------------------------------------------------- comparisons
+
+
+def per_model_factory(by_model):
+    def make(s):
+        llm = FakeLLM(by_model.get(s.llm.model, {}))
+        llm.model = s.llm.model or "default"
+        return llm
+
+    return make
+
+
+def test_comparison_api_end_to_end(env):
+    a = [{"content": "Alex bought a QNAP TS-464 for home backups.", "type": "decision", "tags": ["home-lab"]}]
+    b = [
+        {"content": "Alex bought the QNAP TS-464 NAS for backups at home.", "type": "decision"},
+        {"content": "Alex runs Docker containers on the NAS.", "type": "fact"},
+    ]
+    app = create_app(
+        llm_factory=per_model_factory({"model-a": {"Choosing a NAS": a}, "model-b": {"Choosing a NAS": b}})
+    )
+    c = TestClient(app, base_url="http://localhost:8765")
+    body = {
+        "name": "A vs B",
+        "path": "claude-2026",
+        "sample_size": 5,
+        "strategy": "spread",
+        "min_chars": 0,
+        "variants": [
+            {"label": "A", "overrides": {"llm.model": "model-a"}},
+            {
+                "label": "B",
+                "overrides": {"llm.model": "model-b", "llm.api_key": "sk-b-secret", "extraction.max_memories": 4},
+            },
+        ],
+    }
+    r = c.post("/api/experiments", headers=H, json=body)
+    assert r.status_code == 200, r.text
+    exp_id = r.json()["id"]
+    wait(app)
+
+    exp = c.get(f"/api/experiments/{exp_id}").json()
+    assert exp["name"] == "A vs B" and len(exp["conversations"]) == 2 and exp["running"] is False
+    s = {x["label"]: x for x in exp["summary"]}
+    assert s["A"]["memories"] == 1 and s["B"]["memories"] == 2 and s["B"]["unique"] == 1
+    assert "sk-b-secret" not in c.get(f"/api/experiments/{exp_id}").text
+    assert exp["variants"][1]["api_key_set"] is True
+    assert c.get("/api/candidates/stats").json()["counts"]["pending"] == 0  # nothing reached the review queue
+
+    listed = c.get("/api/experiments").json()["items"][0]
+    assert listed["id"] == exp_id and listed["n_results"] == listed["expected"] == 4
+
+    nas = next(x for x in exp["conversations"] if x["title"] == "Choosing a NAS")
+    rid = nas["results"][str(exp["variants"][1]["id"])]["id"]
+    assert (
+        c.patch(f"/api/experiments/{exp_id}/results/{rid}", headers=H, json={"index": 1, "rating": "drop"}).status_code
+        == 200
+    )
+    assert (
+        c.patch(f"/api/experiments/{exp_id}/results/{rid}", headers=H, json={"index": 9, "rating": "keep"}).status_code
+        == 404
+    )
+    assert (
+        c.patch(f"/api/experiments/{exp_id}/results/{rid}", headers=H, json={"index": 0, "rating": "meh"}).status_code
+        == 400
+    )
+
+    vb = exp["variants"][1]["id"]
+    out = c.post(
+        f"/api/experiments/{exp_id}/variants/{vb}/adopt", headers=H, json={"settings": True, "results": True}
+    ).json()
+    assert out["candidates_added"] == 1 and "(API key)" in out["settings_saved"]
+    sets = c.get("/api/settings").json()["settings"]
+    assert sets["llm.model"]["value"] == "model-b" and sets["llm.api_key"]["is_set"] is True
+    assert sets["extraction.max_memories"]["value"] == 4
+    assert c.get("/api/candidates/stats").json()["counts"]["pending"] == 1
+    # The adopted conversations count as processed: a normal run has nothing left in them.
+    p = c.get("/api/sources/preview", params={"path": "claude-2026"}).json()
+    assert p["already_processed"] == 2
+
+    assert c.delete(f"/api/experiments/{exp_id}", headers=H).status_code == 200
+    assert c.get(f"/api/experiments/{exp_id}").status_code == 404
+
+
+def test_comparison_validation_and_resume(env):
+    app = create_app(llm_factory=per_model_factory({}))
+    c = TestClient(app, base_url="http://localhost:8765")
+    base = {"path": "claude-2026", "min_chars": 0}
+    one = c.post("/api/experiments", headers=H, json={**base, "variants": [{"label": "A"}]})
+    assert one.status_code == 400 and "two" in one.json()["detail"]
+    bad = c.post(
+        "/api/experiments",
+        headers=H,
+        json={**base, "variants": [{"label": "A", "overrides": {"extraction.prompt": "oops {nope}"}}, {"label": "B"}]},
+    )
+    assert bad.status_code == 400 and "variant A" in bad.json()["detail"]
+    forbidden = c.post(
+        "/api/experiments",
+        headers=H,
+        json={**base, "variants": [{"label": "A", "overrides": {"destination.url": "http://x"}}, {"label": "B"}]},
+    )
+    assert forbidden.status_code == 400
+    empty = c.post(
+        "/api/experiments",
+        headers=H,
+        json={**base, "min_chars": 10_000_000, "variants": [{"label": "A"}, {"label": "B"}]},
+    )
+    assert empty.status_code == 400 and "long enough" in empty.json()["detail"]
+    outside = c.post(
+        "/api/experiments", headers=H, json={**base, "path": "..", "variants": [{"label": "A"}, {"label": "B"}]}
+    )
+    assert outside.status_code == 400
+
+    ok = c.post("/api/experiments", headers=H, json={**base, "variants": [{"label": "A"}, {"label": "B"}]})
+    wait(app)
+    exp_id = ok.json()["id"]
+    assert c.post(f"/api/experiments/{exp_id}/run", headers=H).status_code == 200  # resume is allowed
+    wait(app)
+    assert c.post("/api/experiments/999/run", headers=H).status_code == 404

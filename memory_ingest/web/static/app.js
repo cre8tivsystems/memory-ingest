@@ -47,11 +47,14 @@ const state = { meta: null, page: { offset: 0, limit: 50, total: 0 }, selected: 
 
 // ------------------------------------------------------------------ tabs
 
-function showTab(name) {
-  if (!$(`#tab-${name}`)) name = "run";
+function showTab(route) {
+  let [name, arg] = route.split("/");
+  if (!$(`#tab-${name}`)) { name = "run"; arg = undefined; }
   for (const b of $$("nav [role=tab]")) b.setAttribute("aria-selected", String(b.dataset.tab === name));
   for (const s of $$("main > section")) s.hidden = s.id !== `tab-${name}`;
-  if (location.hash !== `#${name}`) history.replaceState(null, "", `#${name}`);
+  const hash = arg ? `#${name}/${arg}` : `#${name}`;
+  if (location.hash !== hash) history.replaceState(null, "", hash);
+  if (name === "compare") return showCompare(arg ? Number(arg) : null);
   ({ run: loadSources, review: loadReview, load: loadLoadTab, settings: loadSettings, history: loadHistory })[name]?.();
 }
 $$("nav [role=tab]").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
@@ -149,6 +152,7 @@ async function pollJob(force = false) {
     if (!$("#tab-review").hidden) loadQueue();
     if (!$("#tab-load").hidden) loadLoadTab();
   }
+  if (!$("#tab-compare").hidden) compareJobTick(job, data.busy, wasRunning);
 }
 
 function renderJob(job, busy) {
@@ -159,6 +163,8 @@ function renderJob(job, busy) {
   pill.hidden = !busy;
   pill.textContent = `${job.label}: ${job.todo ? `${job.index}/${job.todo}` : "starting"}`;
 
+  pill.onclick = () => showTab(job.kind === "compare" && job.experiment_id ? `compare/${job.experiment_id}` : "run");
+  pill.style.cursor = "pointer";
   const card = $("#job-card");
   card.hidden = false;
   $("#job-title").textContent = job.label;
@@ -439,6 +445,264 @@ for (const b of $$("[data-check]")) {
 $("#prompt-default").addEventListener("click", () => {
   const ta = $("#settings-form").elements["extraction.prompt"];
   if (!ta.value || confirm("Replace the current prompt with the built-in one?")) ta.value = state.meta.default_prompt;
+});
+
+
+// ------------------------------------------------------------------ compare tab
+
+const cmp = { id: null, exp: null, settings: null, models: [], lastRefresh: 0 };
+
+async function showCompare(id) {
+  cmp.id = id;
+  $("#compare-list").hidden = !!id;
+  $("#compare-detail").hidden = !id;
+  if (id) return loadExperiment();
+  await Promise.all([loadExperimentList(), prepareCompareForm()]);
+}
+
+async function loadExperimentList() {
+  try {
+    const data = await api("/api/experiments");
+    $("#cmp-rows").replaceChildren(...(data.items.length ? data.items.map((e) => el("tr", {},
+      el("td", {}, el("a", { href: `#compare/${e.id}`, class: "back" }, e.name)),
+      el("td", { class: "small" }, e.source_path.split(/[\\/]/).pop()),
+      el("td", {}, e.n_variants),
+      el("td", {}, `${e.n_results} of ${e.expected}`),
+      el("td", { class: "small" }, e.created_at.replace("T", " ").slice(0, 16)),
+      el("td", {}, el("a", { href: `#compare/${e.id}`, class: "back" }, "Open")),
+    )) : [el("tr", {}, el("td", { colspan: 6, class: "muted" }, "No comparisons yet."))]));
+  } catch (e) { toast(e.message, true); }
+}
+
+async function prepareCompareForm() {
+  const strat = $("#cmp-strategy");
+  if (!strat.options.length) {
+    for (const [k, d] of Object.entries(state.meta.strategies)) strat.append(el("option", { value: k }, d));
+  }
+  try {
+    const [srcs, sets] = await Promise.all([api("/api/sources"), api("/api/settings")]);
+    cmp.settings = sets.settings;
+    const sel = $("#cmp-path"), keep = sel.value || $("#source-path").value;
+    sel.replaceChildren(...srcs.entries.filter((e) => e.type).map((e) =>
+      el("option", { value: e.path }, e.path === "." ? "(the import folder itself)" : e.path)));
+    if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
+  } catch (e) { toast(e.message, true); }
+  if (!$("#cmp-variants").children.length) { addVariant(); addVariant(); }
+  else for (const v of $$("#cmp-variants .variant")) fillPlaceholders(v);
+  if (!cmp.models.length) {
+    api("/api/check/llm", { method: "POST" }).then((r) => {
+      cmp.models = r.models || [];
+      $("#cmp-models")?.replaceChildren(...cmp.models.map((m) => el("option", { value: m })));
+    }).catch(() => {});
+  }
+}
+
+const VARIANT_FIELDS = [
+  ["llm.model", "Model", "text"], ["llm.base_url", "Server URL", "text"], ["llm.api_key", "API key", "password"],
+  ["llm.temperature", "Temperature", "number"], ["extraction.max_memories", "Most memories per call", "number"],
+];
+
+function fillPlaceholders(card) {
+  for (const [key, , type] of VARIANT_FIELDS) {
+    const input = card.querySelector(`[data-key="${key}"]`);
+    const cur = cmp.settings?.[key];
+    if (!input || !cur) continue;
+    const shown = cur.value === "" ? (key === "llm.model" ? "the server's first model" : "not set") : cur.value;
+    input.placeholder = type === "password" ? (cur.is_set ? "same as Settings (saved)" : "same as Settings (none)")
+      : `same as Settings: ${shown}`;
+  }
+}
+
+function addVariant() {
+  const box = $("#cmp-variants");
+  if (box.children.length >= 4) return toast("Up to four variants", true);
+  const letter = String.fromCharCode(65 + box.children.length);
+  const card = el("div", { class: "variant" },
+    el("div", { class: "row between" },
+      el("label", { class: "grow" }, "Label", el("input", { "data-key": "label", value: letter })),
+      el("button", { type: "button", class: "small secondary", onclick: () => { if (box.children.length > 2) card.remove(); else toast("A comparison needs at least two variants", true); } }, "Remove")),
+    ...VARIANT_FIELDS.map(([key, label, type]) => el("label", {}, label,
+      el("input", { "data-key": key, type, step: type === "number" ? "any" : null,
+        list: key === "llm.model" ? "cmp-models" : null, autocomplete: "off" }))),
+    el("details", {}, el("summary", {}, "Custom prompt"),
+      el("textarea", { "data-key": "extraction.prompt", rows: 8, spellcheck: "false",
+        placeholder: "Empty: the prompt from Settings. May use {subject} and {max_memories}." }),
+      el("button", { type: "button", class: "link", onclick: (e) => { e.target.previousElementSibling.value = state.meta.default_prompt; } }, "Start from the built-in prompt")));
+  if (!$("#cmp-models")) document.body.append(el("datalist", { id: "cmp-models" }, ...cmp.models.map((m) => el("option", { value: m }))));
+  box.append(card);
+  fillPlaceholders(card);
+}
+$("#cmp-add").addEventListener("click", addVariant);
+$("#cmp-strategy").addEventListener("change", (e) => { $("#cmp-seed-wrap").hidden = e.target.value !== "random"; });
+
+$("#cmp-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target.elements;
+  const variants = $$("#cmp-variants .variant").map((card) => {
+    const overrides = {};
+    for (const input of card.querySelectorAll("[data-key]")) {
+      const key = input.dataset.key;
+      if (key === "label" || input.value.trim() === "") continue;
+      overrides[key] = input.type === "number" ? Number(input.value) : input.value;
+    }
+    return { label: card.querySelector("[data-key=label]").value.trim(), overrides };
+  });
+  if (variants.every((v) => !Object.keys(v.overrides).length)) return toast("Change at least one setting in a variant: otherwise they are all the same", true);
+  try {
+    const r = await api("/api/experiments", { method: "POST", body: {
+      name: f.name.value.trim(), path: f.path.value, sample_size: Number(f.sample_size.value),
+      strategy: f.strategy.value, min_chars: Number(f.min_chars.value), seed: Number(f.seed.value), variants } });
+    for (const input of $$("#cmp-variants input[type=password]")) input.value = "";
+    showTab(`compare/${r.id}`);
+    pollJob(true);
+  } catch (err) { toast(err.message, true); }
+});
+
+function describeVariant(v) {
+  const o = v.overrides, bits = [];
+  if (o["llm.model"]) bits.push(o["llm.model"]);
+  if (o["llm.base_url"]) bits.push(o["llm.base_url"].replace(/^https?:\/\//, ""));
+  if (v.api_key_set) bits.push("own API key");
+  if (o["llm.temperature"] !== undefined) bits.push(`temperature ${o["llm.temperature"]}`);
+  if (o["extraction.max_memories"] !== undefined) bits.push(`≤${o["extraction.max_memories"]} per call`);
+  if (o["extraction.prompt"]) bits.push("custom prompt");
+  return bits.join(" · ") || "current Settings";
+}
+
+async function loadExperiment() {
+  let exp;
+  try {
+    exp = await api(`/api/experiments/${cmp.id}`);
+  } catch (e) {
+    toast(e.message, true);
+    return showTab("compare");
+  }
+  cmp.exp = exp;
+  cmp.lastRefresh = Date.now();
+  const p = exp.params || {};
+  $("#cmpd-title").textContent = exp.name;
+  $("#cmpd-meta").textContent = `${exp.sample.length} conversations from ${exp.source_path.split(/[\\/]/).pop()}` +
+    ` (${state.meta.strategies[p.strategy] || p.strategy}${p.min_chars ? `, ${p.min_chars}+ characters` : ""}) · created ${exp.created_at.replace("T", " ").slice(0, 16)}`;
+  const expected = exp.sample.length * exp.variants.length;
+  const have = exp.summary.reduce((n, s) => n + s.done + s.failed, 0);
+  const failed = exp.summary.reduce((n, s) => n + s.failed, 0);
+  $("#cmpd-resume").hidden = exp.running || (have >= expected && !failed);
+  $("#cmpd-stop").hidden = !exp.running;
+  renderSummary(exp);
+  renderConversations(exp);
+}
+
+function renderSummary(exp) {
+  // One column per variant, one row per measure: fits two to four variants on any screen.
+  const fmt = (v, suffix = "") => (v === null || v === undefined ? "—" : `${v.toLocaleString()}${suffix}`);
+  const cols = exp.summary.map((s) => ({ s, v: exp.variants.find((x) => x.id === s.variant_id) }));
+  const best = (key, higher = true) => {
+    const vals = cols.map(({ s }) => s[key]).filter((x) => x !== null && x !== undefined);
+    if (vals.length < 2 || new Set(vals).size === 1) return null;
+    return higher ? Math.max(...vals) : Math.min(...vals);
+  };
+  const rows = [
+    ["Changes", ({ v }) => el("span", { class: "what" }, describeVariant(v))],
+    ["Memories", ({ s }) => fmt(s.memories), "memories"],
+    ["Per conversation", ({ s }) => fmt(s.per_conversation), "per_conversation"],
+    ["Only here", ({ s }) => fmt(s.unique), "unique"],
+    ["Average length", ({ s }) => fmt(s.avg_chars, " characters")],
+    ["Time", ({ s }) => (s.seconds === null ? "—" : `${fmt(s.seconds, "s")} · ${fmt(s.avg_seconds, "s")} each`), "seconds", false],
+    ["Tokens in / out", ({ s }) => (s.prompt_tokens || s.completion_tokens ? `${fmt(s.prompt_tokens)} / ${fmt(s.completion_tokens)}` : "—")],
+    ["Failed", ({ s }) => (s.failed ? el("span", { class: "err" }, `${s.failed} of ${s.conversations}`) : "none")],
+    ["Keep rate", ({ s }) => (s.keep_rate === null ? "not rated yet" : `${Math.round(s.keep_rate * 100)}% of ${s.rated} rated`), "keep_rate"],
+    ["", ({ s, v }) => el("button", { class: "small", disabled: exp.running || !s.done, onclick: () => openAdopt(v, s) }, `Use ${v.label}`)],
+  ];
+  $("#cmpd-sum-head").replaceChildren(el("tr", {}, el("th", {}, ""), ...cols.map(({ s, v }) =>
+    el("th", { scope: "col" }, s.label, v.adopted_at ? el("span", { class: "tag", style: "margin-left:.4rem" }, "in use") : null))));
+  $("#cmpd-sum").replaceChildren(...rows.map(([label, cell, key, higher = true]) => {
+    const top = key ? best(key, higher) : null;
+    return el("tr", {}, el("th", { scope: "row" }, label), ...cols.map((c) =>
+      el("td", { class: top !== null && c.s[key] === top ? "best" : null }, cell(c))));
+  }));
+}
+
+function renderConversations(exp) {
+  $("#cmpd-convs").replaceChildren(...exp.conversations.map((c) => el("article", { class: "conv" },
+    el("header", {}, el("strong", {}, c.title || "(not run yet)"),
+      el("span", { class: "muted small" }, [c.date, c.chars ? `${c.chars.toLocaleString()} characters` : null].filter(Boolean).map((x) => ` · ${x}`).join(""))),
+    el("div", { class: "cols" }, ...exp.variants.map((v) => {
+      const r = c.results[String(v.id)];
+      const head = el("h4", {}, el("span", {}, v.label),
+        r && !r.error ? el("span", {}, `${r.memories.length} · ${r.seconds ?? "?"}s`) : null);
+      if (!r) return el("div", { class: "col" }, head, el("p", { class: "muted small" }, exp.running ? "Waiting…" : "Not run"));
+      if (r.error) return el("div", { class: "col" }, head, el("p", { class: "err" }, r.error));
+      if (!r.memories.length) return el("div", { class: "col" }, head, el("p", { class: "muted small" }, "No memories."));
+      return el("div", { class: "col" }, head, ...r.memories.map((m, i) => el("div", { class: `mem ${m.rating || ""}` },
+        el("div", { class: "text" }, m.content),
+        el("div", { class: "row" },
+          m.unique ? el("span", { class: "only", title: "No other variant found something similar" }, "only here") : null,
+          el("span", { class: "tag" }, m.memory_type),
+          el("span", { class: "grow" }),
+          ...["keep", "drop"].map((k) => el("button", { type: "button", class: `rate ${k}`, "aria-pressed": String(m.rating === k),
+            onclick: () => rateMemory(r.id, i, m.rating === k ? null : k) }, k === "keep" ? "Keep" : "Drop"))))));
+    })))));
+}
+
+async function rateMemory(resultId, index, rating) {
+  try {
+    await api(`/api/experiments/${cmp.id}/results/${resultId}`, { method: "PATCH", body: { index, rating } });
+    loadExperiment();
+  } catch (e) { toast(e.message, true); }
+}
+
+function openAdopt(v, s) {
+  const d = $("#adopt-dialog");
+  $("#adopt-label").textContent = v.label;
+  $("#adopt-results").checked = false;
+  $("#adopt-note").textContent = `${describeVariant(v)}. ${s.done} conversations with ${s.memories} memories` +
+    (s.rated ? `, ${s.rated - s.kept} marked Drop.` : ".");
+  d.returnValue = "";
+  d.onclose = async () => {
+    if (d.returnValue !== "ok") return;
+    const body = { settings: $("#adopt-settings").checked, results: $("#adopt-results").checked };
+    if (!body.settings && !body.results) return;
+    try {
+      const r = await api(`/api/experiments/${cmp.id}/variants/${v.id}/adopt`, { method: "POST", body });
+      const names = { "llm.model": "model", "llm.base_url": "server URL", "llm.temperature": "temperature",
+        "llm.max_tokens": "max output tokens", "extraction.max_memories": "memories per call", "extraction.prompt": "prompt",
+        "extraction.chunk_chars": "chunk size", "extraction.overlap_chars": "chunk overlap", "llm.api_key": "API key" };
+      const nice = (keys) => keys.map((k) => names[k] || k).join(", ");
+      const bits = [];
+      if (r.settings_saved.length) bits.push(`Settings updated: ${nice(r.settings_saved)}`);
+      if (r.settings_skipped.length) bits.push(`kept ${nice(r.settings_skipped)} (set by environment)`);
+      if (body.results) bits.push(`${r.candidates_added} memories sent to review`);
+      toast(bits.join("; ") || "Nothing to change: this variant uses the current settings");
+      refreshCounts();
+      loadExperiment();
+    } catch (e) { toast(e.message, true); }
+  };
+  d.showModal();
+}
+
+function compareJobTick(job, busy, wasRunning) {
+  if (!cmp.id) { if (wasRunning && !busy) loadExperimentList(); return; }
+  const mine = job && job.kind === "compare" && job.experiment_id === cmp.id;
+  $("#cmpd-progress").hidden = !(mine && (busy || job.status === "error"));
+  if (mine) {
+    const pct = job.todo ? Math.round((100 * job.index) / job.todo) : 0;
+    $("#cmpd-bar").style.width = `${pct}%`;
+    const last = job.log.length ? job.log[job.log.length - 1].text : "Starting…";
+    $("#cmpd-status").textContent = job.error ? `Stopped: ${job.error}` : `${job.index} of ${job.todo ?? "?"} · ${last}`;
+  }
+  // Refresh results while running (at most every 3 s) and once when the job ends.
+  if ((mine && busy && Date.now() - cmp.lastRefresh > 3000) || (mine && wasRunning && !busy)) loadExperiment();
+}
+
+$("#cmpd-stop").addEventListener("click", async () => { await api("/api/jobs/stop", { method: "POST" }); toast("Stopping after the current conversation…"); });
+$("#cmpd-resume").addEventListener("click", async () => {
+  try { await api(`/api/experiments/${cmp.id}/run`, { method: "POST" }); pollJob(true); loadExperiment(); }
+  catch (e) { toast(e.message, true); }
+});
+$("#cmpd-delete").addEventListener("click", async () => {
+  if (!confirm("Delete this comparison and its results? Nothing in the review queue or memory store is affected.")) return;
+  try { await api(`/api/experiments/${cmp.id}`, { method: "DELETE" }); showTab("compare"); }
+  catch (e) { toast(e.message, true); }
 });
 
 // ------------------------------------------------------------------ history tab

@@ -22,9 +22,11 @@ class FakeLLM:
         self.replies = replies or {}
         self.fail_on = fail_on
         self.calls: list[str] = []
+        self.systems: list[str] = []
 
     def chat(self, system: str, user: str) -> str:
         self.calls.append(user)
+        self.systems.append(system)
         if self.fail_on and self.fail_on in user:
             raise RuntimeError("model fell over")
         for needle, memories in self.replies.items():

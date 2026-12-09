@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
+from .. import compare as cmp
 from ..config import EDITABLE, SECRETS, Settings, effective_settings, env_locked, get_value, load_settings
 from ..destinations import DESTINATIONS, Destination, open_destination
 from ..jobs import run_extract, run_load
@@ -148,7 +149,8 @@ def create_app(config_path: str | None = None, *,
         return {"version": __version__, "statuses": STATUSES, "memory_types": MEMORY_TYPES,
                 "sources": {k: v.description for k, v in BY_NAME.items()},
                 "destinations": {k: v.description for k, v in DESTINATIONS.items()},
-                "default_prompt": DEFAULT_PROMPT, "auth": bool(token)}
+                "default_prompt": DEFAULT_PROMPT, "auth": bool(token),
+                "strategies": cmp.STRATEGIES, "variant_keys": cmp.VARIANT_KEYS}
 
     # -------------------------------------------------------------- settings
 
@@ -379,6 +381,131 @@ def create_app(config_path: str | None = None, *,
                                                          q=f.get("q"))]
             ids = [i for i in ids if (r := st.get(i)) and r["status"] != "loaded"]
             return {"updated": st.set_status(ids, new)}
+        finally:
+            st.close()
+
+    # -------------------------------------------------------------- comparisons
+
+    @app.get("/api/experiments")
+    def experiments():
+        st = store()
+        try:
+            return {"items": cmp.list_experiments(st), "strategies": cmp.STRATEGIES}
+        finally:
+            st.close()
+
+    def start_comparison(exp_id: int, s: Settings, src, label: str):
+        def job(progress, should_stop):
+            st = Store(base.db)
+            try:
+                cmp.run_experiment(s, st, exp_id, src, llm_factory=llm_factory,
+                                   progress=progress, should_stop=should_stop)
+            finally:
+                st.close()
+        try:
+            return runner.start("compare", label, job, experiment_id=exp_id)
+        except RuntimeError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.post("/api/experiments")
+    def create_experiment(body: dict = Body(...)):
+        s = settings()
+        if runner.busy:
+            raise HTTPException(409, f"a {runner.job['kind']} job is already running")
+        try:
+            src = open_source(inside_root(s, body.get("path") or "."), body.get("source_type") or "auto",
+                              root=import_root(s))
+            size = int(body.get("sample_size") or 5)
+            if not 1 <= size <= 200:
+                raise ValueError("sample size must be between 1 and 200")
+            params = {"strategy": body.get("strategy") or "spread", "size": size,
+                      "min_chars": int(body.get("min_chars") if body.get("min_chars") is not None else 1000),
+                      "seed": int(body.get("seed") or 0)}
+            sample = cmp.choose_sample(list(src.conversations()), size, params["strategy"],
+                                       min_chars=params["min_chars"], seed=params["seed"])
+            variants = body.get("variants") or []
+            for v in variants:  # each variant must still produce settings extraction can run with
+                problem = _settings_problem(cmp.apply_overrides(s, cmp.clean_overrides(v.get("overrides") or {})))
+                if problem:
+                    raise ValueError(f"variant {v.get('label') or '?'}: {problem}")
+            st = store()
+            try:
+                exp_id = cmp.create_experiment(st, body.get("name") or "", src, sample, variants, params)
+            finally:
+                st.close()
+        except (ValueError, FileNotFoundError) as e:
+            raise HTTPException(400, str(e)) from None
+        job = start_comparison(exp_id, s, src, f"Comparison #{exp_id}")
+        return {"id": exp_id, "job": job}
+
+    @app.get("/api/experiments/{exp_id}")
+    def experiment(exp_id: int):
+        st = store()
+        try:
+            exp = cmp.get_experiment(st, exp_id)
+        finally:
+            st.close()
+        if not exp:
+            raise HTTPException(404, "no such comparison")
+        exp["running"] = runner.running("compare", experiment_id=exp_id)
+        return exp
+
+    @app.post("/api/experiments/{exp_id}/run")
+    def rerun_experiment(exp_id: int):
+        """Resume a stopped comparison and retry results that failed."""
+        s = settings()
+        st = store()
+        try:
+            exp = cmp.get_experiment(st, exp_id)
+        finally:
+            st.close()
+        if not exp:
+            raise HTTPException(404, "no such comparison")
+        try:
+            rel = Path(exp["source_path"]).resolve().relative_to(import_root(s))
+        except ValueError:
+            raise HTTPException(400, "this comparison's export is no longer inside the import folder") from None
+        try:
+            src = open_source(inside_root(s, str(rel)), exp["source_type"], root=import_root(s))
+        except (ValueError, FileNotFoundError) as e:
+            raise HTTPException(400, str(e)) from None
+        return {"job": start_comparison(exp_id, s, src, f"Comparison #{exp_id}")}
+
+    @app.patch("/api/experiments/{exp_id}/results/{result_id}")
+    def rate_memory(exp_id: int, result_id: int, body: dict = Body(...)):
+        st = store()
+        try:
+            return cmp.rate(st, result_id, int(body.get("index", -1)), body.get("rating"))
+        except (KeyError, IndexError):
+            raise HTTPException(404, "no such memory") from None
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        finally:
+            st.close()
+
+    @app.post("/api/experiments/{exp_id}/variants/{variant_id}/adopt")
+    def adopt_variant(exp_id: int, variant_id: int, body: dict = Body(default={})):
+        if runner.running("compare", experiment_id=exp_id):
+            raise HTTPException(409, "wait for this comparison to finish or stop it first")
+        refuse_during_load()
+        st = store()
+        try:
+            return cmp.adopt(st, exp_id, variant_id, settings=bool(body.get("settings", True)),
+                             results=bool(body.get("results")), locked=env_locked())
+        except KeyError:
+            raise HTTPException(404, "no such variant") from None
+        finally:
+            st.close()
+
+    @app.delete("/api/experiments/{exp_id}")
+    def delete_experiment(exp_id: int):
+        if runner.running("compare", experiment_id=exp_id):
+            raise HTTPException(409, "stop this comparison before deleting it")
+        st = store()
+        try:
+            if not cmp.delete_experiment(st, exp_id):
+                raise HTTPException(404, "no such comparison")
+            return {"deleted": exp_id}
         finally:
             st.close()
 
