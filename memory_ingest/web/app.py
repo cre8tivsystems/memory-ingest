@@ -326,7 +326,8 @@ def create_app(config_path: str | None = None, *,
 
     def refuse_during_load():
         if runner.running("load", dry_run=False):
-            raise HTTPException(409, "memories are being loaded; review changes are paused until it finishes or is stopped")
+            raise HTTPException(409, "memories are being loaded; review changes are paused until it finishes "
+                                     "or is stopped")
 
     @app.patch("/api/candidates/{cid}")
     def edit_candidate(cid: int, body: dict = Body(...)):

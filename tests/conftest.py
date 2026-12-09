@@ -74,7 +74,8 @@ class _MemoryServer(BaseHTTPRequestHandler):
             q = body["query"].lower()
             for m in self.store:
                 if m["content"].lower() == q:
-                    return self._reply(200, {"results": [{"memory": {"content": m["content"]}, "similarity_score": 1.0}]})
+                    hit = {"memory": {"content": m["content"]}, "similarity_score": 1.0}
+                    return self._reply(200, {"results": [hit]})
             return self._reply(200, {"results": []})
         self._reply(404, {"detail": "not found"})
 

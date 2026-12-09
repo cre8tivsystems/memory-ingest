@@ -195,7 +195,16 @@ def cmd_serve(s: Settings, args) -> int:
             print("note: only requests to localhost are answered; to open it by another name, "
                   "set MEMORY_INGEST_ALLOWED_HOSTS", file=sys.stderr)
     print(f"memory-ingest web interface on http://{args.host}:{args.port}")
-    uvicorn.run(create_app(args.config), host=args.host, port=args.port, log_level="warning")
+    if args.reload:
+        # Development: restart when the code changes. Uvicorn needs an import string for that,
+        # so settings travel through the environment.
+        if args.config:
+            os.environ["MEMORY_INGEST_CONFIG"] = args.config
+        from pathlib import Path
+        uvicorn.run("memory_ingest.web.app:create_app", factory=True, host=args.host, port=args.port,
+                    reload=True, reload_dirs=[str(Path(__file__).parent)], log_level="info")
+    else:
+        uvicorn.run(create_app(args.config), host=args.host, port=args.port, log_level="warning")
     return 0
 
 
@@ -255,6 +264,7 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--host", default="127.0.0.1", help="default 127.0.0.1 (this machine only)")
     sv.add_argument("--port", type=int, default=8765)
     sv.add_argument("--import-dir", help="folder whose exports the UI can pick (default: current folder)")
+    sv.add_argument("--reload", action="store_true", help="development: restart when the code changes")
     sv.set_defaults(func=cmd_serve)
     return ap
 

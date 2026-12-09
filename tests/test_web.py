@@ -30,9 +30,11 @@ def env(tmp_path, monkeypatch):
 
 
 def make_client(llm=None, dest_url=None, **kw):
+    def destination(s):
+        return open_destination("mcp-memory-service", dest_url, s.destination.api_key)
+
     app = create_app(llm_factory=lambda s: llm or FakeLLM({"Choosing a NAS": NAS}),
-                     destination_factory=(lambda s: open_destination("mcp-memory-service", dest_url, s.destination.api_key))
-                     if dest_url else None, **kw)
+                     destination_factory=destination if dest_url else None, **kw)
     return TestClient(app, base_url="http://localhost:8765"), app
 
 
@@ -124,7 +126,8 @@ def test_extract_review_and_load_end_to_end(env, memory_server):
     assert c.patch(f"/api/candidates/{cid}", headers=H, json={"memory_type": "bogus"}).status_code == 400
     assert c.patch(f"/api/candidates/{cid}", headers=H, json={"status": "loaded"}).status_code == 400
 
-    n = c.post("/api/candidates/bulk", headers=H, json={"status": "approved", "filter": {"tag": "home-lab", "status": "pending"}}).json()
+    bulk = {"status": "approved", "filter": {"tag": "home-lab", "status": "pending"}}
+    n = c.post("/api/candidates/bulk", headers=H, json=bulk).json()
     assert n["updated"] >= 1
     assert c.post("/api/candidates/bulk", headers=H, json={"status": "approved"}).status_code == 400
 
@@ -212,7 +215,8 @@ def test_dns_rebinding_is_refused(env):
         assert TestClient(app, base_url=base).get("/api/meta").status_code == 200
 
     local = TestClient(app, base_url="http://localhost:8765")
-    r = local.put("/api/settings", headers={**H, "Origin": "http://evil.example:8765"}, json={"extraction.subject": "x"})
+    evil_origin = {**H, "Origin": "http://evil.example:8765"}
+    r = local.put("/api/settings", headers=evil_origin, json={"extraction.subject": "x"})
     assert r.status_code == 403
     assert local.put("/api/settings", headers={**H, "Origin": "http://localhost:8765"},
                      json={"extraction.subject": "x"}).status_code == 200

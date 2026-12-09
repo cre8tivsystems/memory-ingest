@@ -169,12 +169,29 @@ come from its own page.
 
 ## Development
 
+`dev.py` is the project's task runner, like `npm run`. It uses only the standard library,
+so it works on a fresh clone with nothing installed but Python 3.11+, and behaves the same
+on Windows, macOS and Linux (on Windows, use `py` if `python` is not found):
+
 ```bash
-pip install -e ".[dev]"
-pytest
+python dev.py dev      # web interface on http://localhost:8765, reloads as you edit
+python dev.py test     # run the tests; extra arguments go to pytest, e.g. -k web
+python dev.py check    # lint + tests, exactly what CI runs
 ```
 
-Tests run against small synthetic exports in `tests/fixtures`; never commit real exports.
+| Task | What it does |
+|---|---|
+| `setup` | creates `.venv` and installs the project with its web and dev extras (re-run automatically when `pyproject.toml` changes) |
+| `dev` / `serve` | the web interface, with or without auto-reload; exports are read from `./imports` unless you pass `--import-dir` |
+| `test`, `lint`, `fix`, `check` | pytest, ruff, ruff with fixes, both together |
+| `build` | wheel and source package in `dist/` |
+| `docker` | build the image and run it on http://localhost:8765 |
+| `cli ...` | any `memory-ingest` command inside the environment, e.g. `python dev.py cli list` |
+| `clean` | delete build output and caches; `clean --all` also deletes `.venv` |
+
+You never need to activate the virtual environment: every task uses it directly. Tests run
+against small synthetic exports in `tests/fixtures`; never commit real exports. The
+`imports/` folder and `memory-ingest.db` are ignored by git for the same reason.
 
 ## License
 

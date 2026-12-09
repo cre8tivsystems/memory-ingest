@@ -5,7 +5,7 @@ import threading
 import traceback
 from collections import deque
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from itertools import count
 
 JobFn = Callable[[Callable[[dict], None], Callable[[], bool]], object]
@@ -14,7 +14,7 @@ _ids = count(1)
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def describe(ev: dict) -> str | None:
@@ -26,7 +26,8 @@ def describe(ev: dict) -> str | None:
         msg = f"{ev['total']} conversations in the export, {ev['todo']} to process"
         return msg + (f" with {ev['model']}" if ev.get("model") and ev["todo"] else "")
     if e == "start":
-        return f"{ev['todo']} approved candidates" + (" (dry run: nothing will be written)" if ev.get("dry_run") else "")
+        dry = " (dry run: nothing will be written)" if ev.get("dry_run") else ""
+        return f"{ev['todo']} approved candidates{dry}"
     if e == "conversation":
         return f"{ev['candidates']} candidates in {ev['seconds']}s: {ev['title'] or '(untitled)'}"
     if e == "error":

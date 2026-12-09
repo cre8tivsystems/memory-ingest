@@ -150,7 +150,8 @@ def run_load(settings: Settings, store: Store, destination: Destination, *, dry_
             if threshold > 0:
                 similar = destination.find_similar(cand.content)
                 if similar and similar.score >= threshold:
-                    store.set_status([row["id"]], "duplicate", f"{similar.score:.2f} similar to: {similar.content[:200]}")
+                    note = f"{similar.score:.2f} similar to: {similar.content[:200]}"
+                    store.set_status([row["id"]], "duplicate", note)
                     stats.duplicates += 1
                     progress({"event": "duplicate", "index": i, "todo": len(ids), "id": row["id"]})
                     continue

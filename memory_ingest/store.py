@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .models import Candidate, content_hash
@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS settings (
 
 
 def now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 class Store:
@@ -95,7 +95,8 @@ class Store:
 
     def mark(self, key: str, run_id: int, title: str, status: str, candidates: int = 0, error: str = "") -> None:
         self.db.execute(
-            "INSERT INTO processed (key, run_id, title, status, candidates, error, processed_at) VALUES (?,?,?,?,?,?,?) "
+            "INSERT INTO processed (key, run_id, title, status, candidates, error, processed_at) "
+            "VALUES (?,?,?,?,?,?,?) "
             "ON CONFLICT(key) DO UPDATE SET run_id=excluded.run_id, status=excluded.status, "
             "candidates=excluded.candidates, error=excluded.error, processed_at=excluded.processed_at",
             (key, run_id, title, status, candidates, error[:1000], now()))
@@ -184,7 +185,8 @@ class Store:
         if row["status"] == "loaded":
             raise ValueError("this candidate is already in the memory store; edit it there")
         content = content if content is not None else row["content"]
-        dup = self.db.execute("SELECT id FROM candidates WHERE hash=? AND id<>?", (content_hash(content), cid)).fetchone()
+        dup = self.db.execute("SELECT id FROM candidates WHERE hash=? AND id<>?",
+                              (content_hash(content), cid)).fetchone()
         if dup:
             raise ValueError(f"candidate {dup['id']} already has this content")
         self.db.execute(

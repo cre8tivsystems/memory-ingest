@@ -120,7 +120,7 @@ def test_cli_end_to_end_without_llm(tmp_path, memory_server, capsys, monkeypatch
     assert main(["--db", db, "load"]) == 0
     assert len(server.store) == len(rows)
     assert main(["--db", db, "list", "--status", "loaded"]) == 0
-    assert "loaded: %d" % len(rows) in capsys.readouterr().out
+    assert f"loaded: {len(rows)}" in capsys.readouterr().out
 
 
 def test_load_rereads_rows_and_keeps_mid_load_edits(settings, memory_server):
