@@ -1,0 +1,14 @@
+.git
+.github
+tests
+**/__pycache__
+*.db
+*.db-*
+memory-ingest.toml
+review*.jsonl
+exports
+.venv
+venv
+*.egg-info
+build
+dist

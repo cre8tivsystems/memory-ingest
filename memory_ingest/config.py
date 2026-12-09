@@ -50,6 +50,7 @@ class ExtractionSettings:
     overlap_chars: int = 4_000
     date_prefix: bool = True
     prompt_file: str = ""
+    prompt: str = ""          # prompt text; wins over prompt_file (the web UI edits this)
 
 
 @dataclass
@@ -63,6 +64,7 @@ class DestinationSettings:
 @dataclass
 class Settings:
     db: str = "./memory-ingest.db"
+    import_dir: str = ""      # web UI: folder whose contents can be picked as sources
     llm: LLMSettings = field(default_factory=LLMSettings)
     extraction: ExtractionSettings = field(default_factory=ExtractionSettings)
     destination: DestinationSettings = field(default_factory=DestinationSettings)
@@ -70,6 +72,7 @@ class Settings:
 
 ENV = {
     "MEMORY_INGEST_DB": ("db", None),
+    "MEMORY_INGEST_IMPORT_DIR": ("import_dir", None),
     "LLM_BASE_URL": ("llm", "base_url"),
     "LLM_API_KEY": ("llm", "api_key"),
     "LLM_MODEL": ("llm", "model"),
@@ -109,4 +112,50 @@ def load_settings(config_path: str | None = None) -> Settings:
         if val:
             target = s if key is None else getattr(s, section)
             _apply(target, {key or section: val})
+    return s
+
+
+# --------------------------------------------------------------------------- web UI support
+
+#: Settings the web UI may change, by dotted name. Secrets are write-only through the API.
+EDITABLE = {
+    "llm.base_url": str, "llm.api_key": str, "llm.model": str, "llm.temperature": float,
+    "llm.max_tokens": int, "llm.timeout": int,
+    "extraction.subject": str, "extraction.max_memories": int, "extraction.chunk_chars": int,
+    "extraction.overlap_chars": int, "extraction.date_prefix": bool, "extraction.prompt": str,
+    "destination.type": str, "destination.url": str, "destination.api_key": str,
+    "destination.dedupe_threshold": float,
+}
+SECRETS = {"llm.api_key", "destination.api_key"}
+
+
+def env_locked() -> set[str]:
+    """Dotted names set by environment variables. The UI shows them read-only."""
+    locked = set()
+    for env, (section, key) in ENV.items():
+        if os.environ.get(env) and key is not None:
+            locked.add(f"{section}.{key}")
+    return locked
+
+
+def get_value(s: Settings, dotted: str):
+    section, key = dotted.split(".", 1)
+    return getattr(getattr(s, section), key)
+
+
+def set_value(s: Settings, dotted: str, value) -> None:
+    section, key = dotted.split(".", 1)
+    target = getattr(s, section)
+    kind = EDITABLE[dotted]
+    setattr(target, key, _bool(value) if kind is bool else kind(value))
+
+
+def effective_settings(config_path: str | None, saved: dict[str, object]) -> Settings:
+    """File and environment, then values saved from the web UI, except where an environment
+    variable is set: the environment always wins."""
+    s = load_settings(config_path)
+    locked = env_locked()
+    for k, v in saved.items():
+        if k in EDITABLE and k not in locked:
+            set_value(s, k, v)
     return s

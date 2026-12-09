@@ -41,7 +41,19 @@ class ClaudeCodeSessions(Source):
 
     @classmethod
     def detect(cls, path: Path) -> bool:
-        for f in _session_files(path)[:5]:
+        if path.is_file():
+            files = [path] if path.suffix == ".jsonl" else []
+        else:
+            # Sessions sit at projects/<project>/<session>.jsonl, so look one or two levels down
+            # only (a folder that merely contains an export somewhere deeper is not a match) and
+            # stop after a few files (a projects folder can hold thousands).
+            files = []
+            for p in (*path.glob("*.jsonl"), *path.glob("*/*.jsonl")):
+                if "subagents" not in p.parts and not p.name.startswith("agent-"):
+                    files.append(p)
+                if len(files) >= 5:
+                    break
+        for f in files:
             try:
                 with f.open(encoding="utf-8") as fh:
                     first = fh.readline()
@@ -52,7 +64,7 @@ class ClaudeCodeSessions(Source):
         return False
 
     def conversations(self) -> Iterator[Conversation]:
-        for f in _session_files(self.path):
+        for f in self.contained(_session_files(self.path)):
             messages, first_ts, last_ts, cwd, title = [], "", "", "", ""
             with f.open(encoding="utf-8", errors="replace") as fh:
                 for line in fh:

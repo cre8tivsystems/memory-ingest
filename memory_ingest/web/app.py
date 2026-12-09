@@ -1,0 +1,444 @@
+"""The web app: a JSON API under /api and a small static UI.
+
+Security model: meant for one person on a trusted machine or network.
+- Binds to 127.0.0.1 by default (`memory-ingest serve`).
+- Answers only requests addressed to an allowed host name (localhost by default; add more
+  with MEMORY_INGEST_ALLOWED_HOSTS). This stops DNS rebinding: a web page whose own host
+  name is pointed at 127.0.0.1 still sends its own name in the Host header, and is refused.
+  Requests that change something must also come from an allowed Origin, if they name one.
+- Set MEMORY_INGEST_UI_TOKEN to require HTTP Basic auth (any user name, the token as password).
+- Every request that changes something must carry `X-Requested-With: memory-ingest`, which
+  a cross-site form or image cannot send, so other web pages cannot drive this API.
+- Sources can only be picked from inside the import folder.
+- API keys are write-only: the API reports whether one is set, never its value.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import os
+import secrets
+from collections.abc import Callable
+from pathlib import Path
+
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from .. import __version__
+from ..config import EDITABLE, SECRETS, Settings, effective_settings, env_locked, get_value, load_settings
+from ..destinations import DESTINATIONS, Destination, open_destination
+from ..jobs import run_extract, run_load
+from ..llm import LLMClient
+from ..models import MEMORY_TYPES
+from ..pipeline import DEFAULT_PROMPT, build_prompt, model_inputs
+from ..sources import BY_NAME, open_source
+from ..store import STATUSES, Store
+from .runner import JobRunner
+
+STATIC = Path(__file__).parent / "static"
+CSRF_HEADER = "x-requested-with"
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def _hostname(value: str) -> str:
+    """Host name from a Host header or an Origin URL, without port or brackets."""
+    value = value.strip().lower()
+    if "://" in value:
+        value = value.split("://", 1)[1].split("/", 1)[0]
+    if value.startswith("["):  # [::1]:8765
+        return value[1:value.find("]")] if "]" in value else value
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+def _row(r) -> dict:
+    d = dict(r)
+    d["tags"] = json.loads(d["tags"])
+    return d
+
+
+def create_app(config_path: str | None = None, *,
+               llm_factory: Callable[[Settings], LLMClient] | None = None,
+               destination_factory: Callable[[Settings], Destination] | None = None,
+               ui_token: str | None = None, allowed_hosts: list[str] | None = None) -> FastAPI:
+    base = load_settings(config_path)
+    token = ui_token if ui_token is not None else os.environ.get("MEMORY_INGEST_UI_TOKEN", "")
+    if allowed_hosts is None:
+        extra = os.environ.get("MEMORY_INGEST_ALLOWED_HOSTS", "")
+        allowed_hosts = [h.strip() for h in extra.split(",") if h.strip()]
+    hosts = {h.lower() for h in [*LOCAL_HOSTS, *allowed_hosts]}
+    runner = JobRunner()
+
+    def make_llm(s: Settings) -> LLMClient:
+        e = s.llm
+        return LLMClient(e.base_url, e.api_key, e.model, temperature=e.temperature,
+                         max_tokens=e.max_tokens, timeout=e.timeout, json_mode=e.json_mode)
+
+    def make_destination(s: Settings) -> Destination:
+        return open_destination(s.destination.type, s.destination.url, s.destination.api_key)
+
+    llm_factory = llm_factory or make_llm
+    destination_factory = destination_factory or make_destination
+
+    def store() -> Store:
+        return Store(base.db)
+
+    def settings() -> Settings:
+        st = store()
+        try:
+            saved = st.saved_settings()
+        finally:
+            st.close()
+        return effective_settings(config_path, saved)
+
+    def import_root(s: Settings) -> Path:
+        return Path(s.import_dir or os.getcwd()).expanduser().resolve()
+
+    def inside_root(s: Settings, rel: str) -> Path:
+        root = import_root(s)
+        path = (root / rel).resolve()
+        if path != root and root not in path.parents:
+            raise HTTPException(400, "that path is outside the import folder")
+        if not path.exists():
+            raise HTTPException(404, f"{rel} not found in the import folder")
+        return path
+
+    app = FastAPI(title="memory-ingest", version=__version__, docs_url="/api/docs", openapi_url="/api/openapi.json")
+    app.state.runner = runner
+
+    # -------------------------------------------------------------- auth and CSRF guard
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        if request.url.path != "/api/health":
+            host = _hostname(request.headers.get("host", ""))
+            if "*" not in hosts and host not in hosts:
+                return JSONResponse({"detail": f"host {host!r} is not allowed; add it to "
+                                               "MEMORY_INGEST_ALLOWED_HOSTS"}, status_code=421)
+            origin = request.headers.get("origin")
+            if origin and request.method not in ("GET", "HEAD", "OPTIONS") and \
+                    "*" not in hosts and _hostname(origin) not in hosts:
+                return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
+        if token and request.url.path != "/api/health":
+            ok = False
+            auth = request.headers.get("authorization", "")
+            if auth.lower().startswith("basic "):
+                try:
+                    _, _, pw = base64.b64decode(auth[6:]).decode("utf-8").partition(":")
+                    ok = secrets.compare_digest(pw.encode(), token.encode())
+                except (binascii.Error, UnicodeDecodeError):
+                    ok = False
+            if not ok:
+                return JSONResponse({"detail": "authentication required"}, status_code=401,
+                                    headers={"WWW-Authenticate": 'Basic realm="memory-ingest"'})
+        if request.method not in ("GET", "HEAD", "OPTIONS") and \
+                request.headers.get(CSRF_HEADER) != "memory-ingest":
+            return JSONResponse({"detail": f"missing {CSRF_HEADER} header"}, status_code=403)
+        return await call_next(request)
+
+    # -------------------------------------------------------------- basics
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok", "version": __version__}
+
+    @app.get("/api/meta")
+    def meta():
+        return {"version": __version__, "statuses": STATUSES, "memory_types": MEMORY_TYPES,
+                "sources": {k: v.description for k, v in BY_NAME.items()},
+                "destinations": {k: v.description for k, v in DESTINATIONS.items()},
+                "default_prompt": DEFAULT_PROMPT, "auth": bool(token)}
+
+    # -------------------------------------------------------------- settings
+
+    @app.get("/api/settings")
+    def get_settings():
+        s = settings()
+        locked = env_locked()
+        out = {}
+        for k in EDITABLE:
+            v = get_value(s, k)
+            out[k] = {"value": "" if k in SECRETS else v, "locked": k in locked}
+            if k in SECRETS:
+                out[k]["is_set"] = bool(v)
+        return {"settings": out, "import_dir": str(import_root(s)), "db": str(Path(base.db).resolve())}
+
+    @app.put("/api/settings")
+    def put_settings(values: dict = Body(...)):
+        """Send only the settings to change. For API keys, "" clears and a missing key keeps."""
+        locked = env_locked()
+        clean = {}
+        for k, v in values.items():
+            if k not in EDITABLE:
+                raise HTTPException(400, f"unknown setting {k}")
+            if k in locked:
+                raise HTTPException(400, f"{k} is set by an environment variable")
+            try:
+                clean[k] = None if v is None else (EDITABLE[k](v) if EDITABLE[k] is not bool else bool(v))
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"{k}: invalid value {v!r}") from None
+        st = store()
+        try:
+            merged = {**st.saved_settings(), **{k: v for k, v in clean.items() if v is not None}}
+            problem = _settings_problem(effective_settings(config_path, merged))
+            if problem:
+                raise HTTPException(400, problem)
+            st.save_settings(clean)
+        finally:
+            st.close()
+        return get_settings()
+
+    @app.post("/api/check/llm")
+    def check_llm():
+        s = settings()
+        try:
+            llm = llm_factory(s)
+            models = llm.models() if hasattr(llm, "models") else [llm.model]
+        except Exception as e:
+            return {"ok": False, "message": str(e)}
+        return {"ok": True, "message": f"Connected. Using {llm.model}.", "models": models}
+
+    @app.post("/api/check/destination")
+    def check_destination():
+        try:
+            return {"ok": True, "message": destination_factory(settings()).check()}
+        except Exception as e:
+            return {"ok": False, "message": str(e)}
+
+    # -------------------------------------------------------------- sources
+
+    @app.get("/api/sources")
+    def list_sources():
+        s = settings()
+        root = import_root(s)
+        if not root.exists():
+            return {"import_dir": str(root), "entries": [], "error": "the import folder does not exist"}
+        entries = []
+        candidates = [root] + sorted(p for p in root.iterdir() if not p.name.startswith("."))
+        for p in candidates:
+            if p.is_file() and p.suffix not in (".json", ".jsonl"):
+                continue
+            kind = next((name for name, cls in BY_NAME.items() if _safe_detect(cls, p)), None)
+            entries.append({"path": "." if p == root else p.name, "is_dir": p.is_dir(), "type": kind})
+        return {"import_dir": str(root), "entries": entries}
+
+    @app.get("/api/sources/preview")
+    def preview_source(path: str, source_type: str = "auto"):
+        s = settings()
+        try:
+            src = open_source(inside_root(s, path), source_type, root=import_root(s))
+            convs = list(src.conversations())
+            notes = sum(1 for _ in src.notes())
+        except (ValueError, FileNotFoundError) as e:
+            raise HTTPException(400, str(e)) from None
+        st = store()
+        try:
+            done = sum(1 for c in convs if st.is_done(c.key))
+        finally:
+            st.close()
+        x = s.extraction
+        calls = sum(len(model_inputs(c, x.chunk_chars, x.overlap_chars)) for c in convs)
+        return {"type": src.name, "description": src.description, "conversations": len(convs),
+                "already_processed": done, "notes": notes, "model_calls": calls,
+                "first": min((c.date for c in convs if c.date), default=None),
+                "last": max((c.date for c in convs if c.date), default=None)}
+
+    # -------------------------------------------------------------- jobs
+
+    @app.get("/api/jobs/current")
+    def current_job():
+        return {"job": runner.snapshot(), "busy": runner.busy}
+
+    @app.post("/api/jobs/stop")
+    def stop_job():
+        return {"stopping": runner.stop()}
+
+    @app.post("/api/jobs/extract")
+    def start_extract(body: dict = Body(...)):
+        s = settings()
+        path = inside_root(s, body.get("path") or ".")
+        try:
+            src = open_source(path, body.get("source_type") or "auto", root=import_root(s))
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        limit = body.get("limit") or None
+        include_conversations = body.get("include_conversations", True)
+
+        def job(progress, should_stop):
+            st = Store(base.db)  # this thread's own connection
+            try:
+                # The model is only contacted if a conversation still needs extracting.
+                run_extract(s, src, st, limit=limit, include_notes=body.get("include_notes", True),
+                            include_conversations=include_conversations,
+                            auto_approve=bool(body.get("auto_approve")), llm_factory=lambda: llm_factory(s),
+                            progress=progress, should_stop=should_stop)
+            finally:
+                st.close()
+
+        label = f"{'Sample' if limit else 'Full'} extraction from {path.name or path}"
+        try:
+            return {"job": runner.start("extract", label, job)}
+        except RuntimeError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.post("/api/jobs/load")
+    def start_load(body: dict = Body(default={})):
+        s = settings()
+        dest = destination_factory(s)
+        dry = bool(body.get("dry_run"))
+
+        def job(progress, should_stop):
+            st = Store(base.db)
+            try:
+                run_load(s, st, dest, dry_run=dry, extra_tags=body.get("tags") or [],
+                         progress=progress, should_stop=should_stop)
+            finally:
+                st.close()
+
+        try:
+            return {"job": runner.start("load", "Dry run" if dry else "Load approved memories", job, dry_run=dry)}
+        except RuntimeError as e:
+            raise HTTPException(409, str(e)) from None
+
+    # -------------------------------------------------------------- review queue
+
+    @app.get("/api/candidates")
+    def list_candidates(status: str | None = None, tag: str | None = None, origin: str | None = None,
+                        q: str | None = None, offset: int = 0, limit: int = 50):
+        limit = max(1, min(limit, 500))
+        st = store()
+        try:
+            rows = st.candidates(status or None, tag or None, origin or None, limit, q or None, offset)
+            total = st.count_candidates(status or None, tag or None, origin or None, q or None)
+        finally:
+            st.close()
+        return {"total": total, "offset": offset, "limit": limit, "items": [_row(r) for r in rows]}
+
+    @app.get("/api/candidates/stats")
+    def candidate_stats(status: str | None = None):
+        st = store()
+        try:
+            return {"counts": {k: st.counts().get(k, 0) for k in STATUSES},
+                    "tags": st.tag_counts(status or None), "errors": len(st.errors())}
+        finally:
+            st.close()
+
+    def refuse_during_load():
+        if runner.running("load", dry_run=False):
+            raise HTTPException(409, "memories are being loaded; review changes are paused until it finishes "
+                                     "or is stopped")
+
+    @app.patch("/api/candidates/{cid}")
+    def edit_candidate(cid: int, body: dict = Body(...)):
+        refuse_during_load()
+        st = store()
+        try:
+            if not st.get(cid):
+                raise HTTPException(404, "no such candidate")
+            if any(k in body for k in ("content", "tags", "memory_type")):
+                mtype = body.get("memory_type")
+                if mtype and mtype not in MEMORY_TYPES:
+                    raise HTTPException(400, f"memory_type must be one of {', '.join(MEMORY_TYPES)}")
+                tags = body.get("tags")
+                if tags is not None and not (isinstance(tags, list) and all(isinstance(t, str) for t in tags)):
+                    raise HTTPException(400, "tags must be a list of strings")
+                content = body.get("content")
+                if content is not None and len(content.strip()) < 3:
+                    raise HTTPException(400, "content is empty")
+                try:
+                    st.edit(cid, content.strip() if content else None, tags, mtype)
+                except ValueError as e:
+                    raise HTTPException(409, str(e)) from None
+            if "status" in body:
+                if body["status"] not in ("pending", "approved", "rejected"):
+                    raise HTTPException(400, "status must be pending, approved or rejected")
+                if st.get(cid)["status"] == "loaded":
+                    raise HTTPException(409, "already loaded into the memory store")
+                st.set_status([cid], body["status"])
+            return _row(st.get(cid))
+        finally:
+            st.close()
+
+    @app.post("/api/candidates/bulk")
+    def bulk_status(body: dict = Body(...)):
+        """Set a status on candidate ids, or on everything matching a filter."""
+        refuse_during_load()
+        new = body.get("status")
+        if new not in ("pending", "approved", "rejected"):
+            raise HTTPException(400, "status must be pending, approved or rejected")
+        st = store()
+        try:
+            if body.get("ids"):
+                ids = [int(i) for i in body["ids"]]
+            else:
+                f = body.get("filter") or {}
+                if not f:
+                    raise HTTPException(400, "give ids or a filter")
+                ids = [r["id"] for r in st.candidates(f.get("status"), f.get("tag"), f.get("origin"),
+                                                         q=f.get("q"))]
+            ids = [i for i in ids if (r := st.get(i)) and r["status"] != "loaded"]
+            return {"updated": st.set_status(ids, new)}
+        finally:
+            st.close()
+
+    @app.get("/api/errors")
+    def errors():
+        st = store()
+        try:
+            return {"items": [dict(r) for r in st.errors()]}
+        finally:
+            st.close()
+
+    @app.get("/api/runs")
+    def runs():
+        st = store()
+        try:
+            out = []
+            for r in st.runs():
+                d = dict(r)
+                d["stats"] = json.loads(d["stats"]) if d["stats"] else None
+                out.append(d)
+            return {"items": out}
+        finally:
+            st.close()
+
+    # -------------------------------------------------------------- UI
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def index():
+        return FileResponse(STATIC / "index.html")
+
+    return app
+
+
+def _settings_problem(s: Settings) -> str | None:
+    x = s.extraction
+    if x.chunk_chars < 2000:
+        return "Chunk size must be at least 2000 characters"
+    if not 0 <= x.overlap_chars < x.chunk_chars:
+        return (f"Chunk overlap ({x.overlap_chars}) must be smaller than the chunk size "
+                f"({x.chunk_chars})")
+    if x.max_memories < 1:
+        return "Most memories per model call must be at least 1"
+    if not 0 <= s.llm.temperature <= 2:
+        return "Temperature must be between 0 and 2"
+    if s.llm.max_tokens < 256 or s.llm.timeout < 1:
+        return "Max output tokens must be at least 256 and the timeout at least 1 second"
+    if not 0 <= s.destination.dedupe_threshold <= 1:
+        return "Duplicate threshold must be between 0 and 1"
+    if x.prompt.strip():
+        try:
+            build_prompt(x.subject, x.max_memories, prompt=x.prompt)
+        except ValueError as e:
+            return str(e)
+    return None
+
+
+def _safe_detect(cls, path: Path) -> bool:
+    try:
+        return cls.detect(path)
+    except Exception:
+        return False

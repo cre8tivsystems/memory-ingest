@@ -16,8 +16,10 @@ export folder ──► source adapter ──► LLM extraction ──► review
   Claude Code)                          filter)
 ```
 
-> **Status: early (0.1).** The command-line tool works end to end. A web interface and a
-> Docker image are next: see the [roadmap](#roadmap).
+![The review queue](docs/review.png)
+
+> **Status: early (0.2).** Works end to end from the web interface or the command line.
+> See the [roadmap](#roadmap).
 
 ## Why
 
@@ -43,12 +45,43 @@ export folder ──► source adapter ──► LLM extraction ──► review
 The format is detected automatically. Adding a source is one small class: see
 [`memory_ingest/sources`](memory_ingest/sources).
 
-## Quick start
-
-Requires Python 3.11+. The core has no third-party dependencies.
+## Quick start: Docker
 
 ```bash
-pip install git+https://github.com/cre8tivsystems/memory-ingest
+docker run -d --name memory-ingest -p 127.0.0.1:8765:8765 \
+  -v memory-ingest:/data \
+  -v "$HOME/Downloads/exports:/imports:ro" \
+  ghcr.io/cre8tivsystems/memory-ingest:main
+```
+
+Open http://localhost:8765, then:
+
+1. **Settings**: point it at your model (any OpenAI-compatible `/v1` URL) and your memory
+   server, set whose memories these are, and use **Test connection** on both.
+2. **Run**: pick an unzipped export from the import folder, run a sample of 10
+   conversations, and read the results.
+3. **Review**: approve, edit or reject, one at a time or everything matching a filter.
+4. **Run** again with **Process everything** (stop and resume whenever you like), review,
+   then **Load**.
+
+[`docker-compose.example.yml`](docker-compose.example.yml) runs it next to
+mcp-memory-service. Inside Docker, reach a model on the host at
+`http://host.docker.internal:<port>/v1`.
+
+The interface has no accounts. It is published on `127.0.0.1` only in the examples above, and
+it answers only requests addressed to `localhost`, `127.0.0.1` or `[::1]`. To open it under
+another name (say `http://nas.lan:8765`), add that name to `MEMORY_INGEST_ALLOWED_HOSTS`, and
+also set `MEMORY_INGEST_UI_TOKEN` so the browser asks for it (any user name, the token as
+password).
+
+## Quick start: command line
+
+Requires Python 3.11+. The core has no third-party dependencies; `[web]` adds the interface.
+
+```bash
+pip install "memory-ingest[web] @ git+https://github.com/cre8tivsystems/memory-ingest"
+memory-ingest serve --import-dir ~/Downloads/exports   # the web interface, or:
+
 cp memory-ingest.example.toml memory-ingest.toml    # then edit
 export LLM_API_KEY=...          # if your model server needs one
 export MEMORY_API_KEY=...       # your memory server's API key
@@ -93,6 +126,12 @@ variables, overridden by command-line flags.
 | `MEMORY_URL`, `MEMORY_API_KEY` (or `MCP_MEMORY_API_KEY`) | the memory server |
 | `MEMORY_INGEST_SUBJECT` | whose memories these are, used in the prompt |
 | `MEMORY_INGEST_DB` | the local state database (default `./memory-ingest.db`) |
+| `MEMORY_INGEST_IMPORT_DIR` | web interface: the folder whose exports can be picked |
+| `MEMORY_INGEST_UI_TOKEN` | web interface: require this token (HTTP Basic password) |
+| `MEMORY_INGEST_ALLOWED_HOSTS` | web interface: extra host names it may be reached by, comma-separated (localhost always works) |
+
+In the web interface, settings saved on the Settings page are stored in the state database.
+A setting given by an environment variable always wins and shows as locked.
 
 ### Choosing a model
 
@@ -109,26 +148,50 @@ To change what gets extracted, copy the prompt from
 
 `memory-ingest` sends conversation text to the LLM you configure and approved memories to the
 memory server you configure: nothing else, and no telemetry. Its state database holds the
-proposed memories, so keep it somewhere private; `.gitignore` excludes it.
+proposed memories and any API keys saved from the Settings page, so keep it somewhere private
+(in Docker it lives in the `/data` volume; `.gitignore` excludes it). Prefer environment
+variables for keys if you'd rather not store them.
+
+The web interface only reads exports inside its import folder (links pointing outside it are
+ignored), never shows saved API keys, refuses requests addressed to host names it does not
+know (which blocks DNS-rebinding attacks from web pages), and refuses changes that do not
+come from its own page.
 
 ## Roadmap
 
 - [x] Pipeline and CLI: Claude, ChatGPT and Claude Code sources; mcp-memory-service destination
-- [ ] Web interface: settings with connection tests, sample and full runs with live
+- [x] Web interface: settings with connection tests, sample and full runs with live
       progress, a review queue, import
-- [ ] Docker image and compose example
+- [x] Docker image (`ghcr.io/cre8tivsystems/memory-ingest`) and compose example
 - [ ] Side-by-side model and prompt comparison
 - [ ] Watched folders and scheduled ingestion of new Claude Code sessions
 - [ ] More destinations: Mem0, Basic Memory, plain Markdown / Obsidian
 
 ## Development
 
+`dev.py` is the project's task runner, like `npm run`. It uses only the standard library,
+so it works on a fresh clone with nothing installed but Python 3.11+, and behaves the same
+on Windows, macOS and Linux (on Windows, use `py` if `python` is not found):
+
 ```bash
-pip install -e ".[dev]"
-pytest
+python dev.py dev      # web interface on http://localhost:8765, reloads as you edit
+python dev.py test     # run the tests; extra arguments go to pytest, e.g. -k web
+python dev.py check    # lint + tests, exactly what CI runs
 ```
 
-Tests run against small synthetic exports in `tests/fixtures`; never commit real exports.
+| Task | What it does |
+|---|---|
+| `setup` | creates `.venv` and installs the project with its web and dev extras (re-run automatically when `pyproject.toml` changes) |
+| `dev` / `serve` | the web interface, with or without auto-reload; exports are read from `./imports` unless you pass `--import-dir` |
+| `test`, `lint`, `fix`, `check` | pytest, ruff, ruff with fixes, both together |
+| `build` | wheel and source package in `dist/` |
+| `docker` | build the image and run it on http://localhost:8765 |
+| `cli ...` | any `memory-ingest` command inside the environment, e.g. `python dev.py cli list` |
+| `clean` | delete build output and caches; `clean --all` also deletes `.venv` |
+
+You never need to activate the virtual environment: every task uses it directly. Tests run
+against small synthetic exports in `tests/fixtures`; never commit real exports. The
+`imports/` folder and `memory-ingest.db` are ignored by git for the same reason.
 
 ## License
 

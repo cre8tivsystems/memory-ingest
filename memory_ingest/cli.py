@@ -8,6 +8,7 @@
   memory-ingest reject IDS...              reject candidates
   memory-ingest load [--dry-run]           write approved candidates to the memory store
   memory-ingest errors                     conversations that failed and will be retried
+  memory-ingest serve                      start the web interface (pip install "memory-ingest[web]")
 """
 from __future__ import annotations
 
@@ -173,6 +174,40 @@ def cmd_errors(s: Settings, args) -> int:
     return 0
 
 
+def cmd_serve(s: Settings, args) -> int:
+    try:
+        import uvicorn
+
+        from .web.app import create_app
+    except ImportError:
+        print('The web interface needs extra packages: pip install "memory-ingest[web]"', file=sys.stderr)
+        return 1
+    import os
+    if args.import_dir:
+        os.environ["MEMORY_INGEST_IMPORT_DIR"] = args.import_dir
+    if args.db:
+        os.environ["MEMORY_INGEST_DB"] = args.db
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        if not os.environ.get("MEMORY_INGEST_UI_TOKEN"):
+            print("warning: listening beyond this machine without MEMORY_INGEST_UI_TOKEN set; "
+                  "anyone who can reach this port can use it", file=sys.stderr)
+        if not os.environ.get("MEMORY_INGEST_ALLOWED_HOSTS"):
+            print("note: only requests to localhost are answered; to open it by another name, "
+                  "set MEMORY_INGEST_ALLOWED_HOSTS", file=sys.stderr)
+    print(f"memory-ingest web interface on http://{args.host}:{args.port}")
+    if args.reload:
+        # Development: restart when the code changes. Uvicorn needs an import string for that,
+        # so settings travel through the environment.
+        if args.config:
+            os.environ["MEMORY_INGEST_CONFIG"] = args.config
+        from pathlib import Path
+        uvicorn.run("memory_ingest.web.app:create_app", factory=True, host=args.host, port=args.port,
+                    reload=True, reload_dirs=[str(Path(__file__).parent)], log_level="info")
+    else:
+        uvicorn.run(create_app(args.config), host=args.host, port=args.port, log_level="warning")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="memory-ingest", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -224,6 +259,13 @@ def build_parser() -> argparse.ArgumentParser:
     ld.set_defaults(func=cmd_load)
 
     sub.add_parser("errors", help="list conversations that failed").set_defaults(func=cmd_errors)
+
+    sv = sub.add_parser("serve", help="start the web interface")
+    sv.add_argument("--host", default="127.0.0.1", help="default 127.0.0.1 (this machine only)")
+    sv.add_argument("--port", type=int, default=8765)
+    sv.add_argument("--import-dir", help="folder whose exports the UI can pick (default: current folder)")
+    sv.add_argument("--reload", action="store_true", help="development: restart when the code changes")
+    sv.set_defaults(func=cmd_serve)
     return ap
 
 

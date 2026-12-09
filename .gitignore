@@ -15,3 +15,7 @@ dist/
 .venv/
 venv/
 .pytest_cache/
+
+# dev.py
+imports/
+.ruff_cache/
