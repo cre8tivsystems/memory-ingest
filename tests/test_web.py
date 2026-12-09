@@ -459,3 +459,73 @@ def test_comparison_validation_and_resume(env):
     assert c.post(f"/api/experiments/{exp_id}/run", headers=H).status_code == 200  # resume is allowed
     wait(app)
     assert c.post("/api/experiments/999/run", headers=H).status_code == 404
+
+
+def test_adopting_results_waits_for_a_running_extraction(env):
+    import threading
+
+    gate, entered = threading.Event(), threading.Event()
+
+    def make(s):
+        class Slow(FakeLLM):
+            def chat(self, system, user):
+                entered.set()
+                gate.wait(5)
+                return super().chat(system, user)
+
+        llm = Slow({})
+        llm.model = s.llm.model or "m"
+        return llm
+
+    app = create_app(llm_factory=make)
+    c = TestClient(app, base_url="http://localhost:8765")
+    gate.set()
+    r = c.post(
+        "/api/experiments",
+        headers=H,
+        json={
+            "path": "claude-2026",
+            "min_chars": 0,
+            "variants": [
+                {"label": "A", "overrides": {"llm.model": "a"}},
+                {"label": "B", "overrides": {"llm.model": "b"}},
+            ],
+        },
+    )
+    exp_id = r.json()["id"]
+    wait(app)
+    vid = c.get(f"/api/experiments/{exp_id}").json()["variants"][0]["id"]
+
+    gate.clear()
+    entered.clear()
+    c.post("/api/jobs/extract", headers=H, json={"path": "claude-2026", "include_notes": False})
+    assert entered.wait(5)
+    blocked = c.post(f"/api/experiments/{exp_id}/variants/{vid}/adopt", headers=H, json={"results": True})
+    assert blocked.status_code == 409 and "extraction is running" in blocked.json()["detail"]
+    settings_only = c.post(
+        f"/api/experiments/{exp_id}/variants/{vid}/adopt", headers=H, json={"settings": True, "results": False}
+    )
+    assert settings_only.status_code == 200
+    gate.set()
+    wait(app)
+
+
+def test_adopt_reports_settings_that_would_break(env):
+    app = create_app(llm_factory=per_model_factory({}))
+    c = TestClient(app, base_url="http://localhost:8765")
+    r = c.post(
+        "/api/experiments",
+        headers=H,
+        json={
+            "path": "claude-2026",
+            "min_chars": 0,
+            "variants": [{"label": "A", "overrides": {"extraction.overlap_chars": 8000}}, {"label": "B"}],
+        },
+    )
+    exp_id = r.json()["id"]
+    wait(app)
+    vid = c.get(f"/api/experiments/{exp_id}").json()["variants"][0]["id"]
+    c.put("/api/settings", headers=H, json={"extraction.chunk_chars": 6000, "extraction.overlap_chars": 1000})
+    r = c.post(f"/api/experiments/{exp_id}/variants/{vid}/adopt", headers=H, json={"settings": True})
+    assert r.status_code == 400 and "overlap" in r.json()["detail"]
+    assert c.get("/api/settings").json()["settings"]["extraction.overlap_chars"]["value"] == 1000

@@ -83,6 +83,10 @@ def run_extract(settings: Settings, source: Source, store: Store, *, limit: int 
         if should_stop():
             stats.stopped = True
             break
+        if store.is_done(conv.key):
+            # Finished since this run started, e.g. by adopting a comparison's results.
+            progress({"event": "already_done", "index": i, "todo": len(todo), "title": conv.title})
+            continue
         started = time.time()
         try:
             cands = extract_candidates(conv, llm, system, chunk_chars=x.chunk_chars,
@@ -92,6 +96,11 @@ def run_extract(settings: Settings, source: Source, store: Store, *, limit: int 
             stats.conversations_failed += 1
             stats.errors.append(f"{conv.title}: {e}")
             progress({"event": "error", "index": i, "todo": len(todo), "title": conv.title, "error": str(e)})
+            continue
+        if store.is_done(conv.key):
+            # Another path finished this conversation while the model was working: keep theirs
+            # rather than queueing a second, differently worded set of memories.
+            progress({"event": "already_done", "index": i, "todo": len(todo), "title": conv.title})
             continue
         n = store.add_candidates(cands, run_id, conv.key, status)
         store.mark(conv.key, run_id, conv.title, "done", n)

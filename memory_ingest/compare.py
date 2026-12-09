@@ -16,10 +16,10 @@ from copy import deepcopy
 from dataclasses import asdict
 from typing import Any
 
-from .config import EDITABLE, SECRETS, Settings, set_value
+from .config import EDITABLE, SECRETS, Settings, get_value, set_value, settings_problem
 from .llm import LLMClient
 from .models import Candidate, Conversation
-from .pipeline import build_prompt, extract_candidates, transcript
+from .pipeline import DEFAULT_PROMPT, build_prompt, extract_candidates, transcript
 from .sources import Source
 from .store import Store, now
 
@@ -76,6 +76,31 @@ def clean_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def snapshot(s: Settings) -> dict[str, Any]:
+    """Every setting that shapes extraction, as it is now: stored with a comparison so a
+    resumed run uses exactly what the first half used, whatever Settings say by then.
+    API keys are left out (they do not change results); the prompt is stored as text, even
+    when it comes from a file or the built-in default."""
+    snap = {k: get_value(s, k) for k in EDITABLE
+            if k.split(".")[0] in ("llm", "extraction") and k not in SECRETS}
+    x = s.extraction
+    if not (x.prompt or "").strip():
+        snap["extraction.prompt"] = (open(x.prompt_file, encoding="utf-8").read() if x.prompt_file
+                                     else DEFAULT_PROMPT)
+    return snap
+
+
+def variant_settings(current: Settings, variant: dict) -> Settings:
+    """What a variant runs with: the snapshot taken at creation (if any) on top of the
+    current settings (for API keys), then the variant's own overrides."""
+    s = deepcopy(current)
+    for k, v in (variant.get("settings") or {}).items():
+        if k in EDITABLE and k not in SECRETS:
+            set_value(s, k, v)
+    s.extraction.prompt_file = ""  # the snapshot holds the prompt text itself
+    return apply_overrides(s, variant["overrides"])
+
+
 def apply_overrides(base: Settings, overrides: dict[str, Any]) -> Settings:
     s = deepcopy(base)
     for k, v in overrides.items():
@@ -84,7 +109,8 @@ def apply_overrides(base: Settings, overrides: dict[str, Any]) -> Settings:
 
 
 def create_experiment(store: Store, name: str, source: Source, sample: list[Conversation],
-                      variants: list[dict], params: dict) -> int:
+                      variants: list[dict], params: dict, base: Settings | None = None) -> int:
+    """`base` is the current settings; they are snapshotted with every variant."""
     if len(variants) < 2:
         raise ValueError("a comparison needs at least two variants")
     if not sample:
@@ -93,14 +119,15 @@ def create_experiment(store: Store, name: str, source: Source, sample: list[Conv
     if len(set(labels)) != len(labels):
         raise ValueError("variant labels must be different")
     cleaned = [clean_overrides(v.get("overrides") or {}) for v in variants]
+    snap = json.dumps(snapshot(base)) if base is not None else None
     cur = store.db.execute(
         "INSERT INTO experiments (name, source_path, source_type, sample, params, created_at) VALUES (?,?,?,?,?,?)",
         (name or f"Comparison {now()[:16].replace('T', ' ')}", str(source.path), source.name,
          json.dumps([c.id for c in sample]), json.dumps(params), now()))
     exp_id = cur.lastrowid
     for i, (label, ov) in enumerate(zip(labels, cleaned, strict=True)):
-        store.db.execute("INSERT INTO variants (experiment_id, position, label, overrides) VALUES (?,?,?,?)",
-                         (exp_id, i, label, json.dumps(ov)))
+        store.db.execute("INSERT INTO variants (experiment_id, position, label, overrides, settings) "
+                         "VALUES (?,?,?,?,?)", (exp_id, i, label, json.dumps(ov), snap))
     store.db.commit()
     return exp_id
 
@@ -125,6 +152,7 @@ def get_variants(store: Store, exp_id: int, *, redact: bool = True) -> list[dict
     for r in store.db.execute("SELECT * FROM variants WHERE experiment_id=? ORDER BY position", (exp_id,)):
         d = dict(r)
         ov = json.loads(d["overrides"])
+        d["settings"] = json.loads(d["settings"]) if d.get("settings") else None
         if redact:
             d["api_key_set"] = bool(ov.get("llm.api_key"))
             ov = {k: v for k, v in ov.items() if k not in SECRETS}
@@ -189,10 +217,27 @@ _STOP = set("a an the and or of to in on for with at by from is are was were be 
             "this that these those it as into about over under than then so not no".split())
 
 
+# Scripts written without spaces between words: Chinese, Japanese kana, Korean, Thai, Lao, Khmer.
+_UNSPACED = re.compile("[\u0e00-\u0eff\u1780-\u17ff\u3040-\u30ff\u3400-\u4dbf"
+                       "\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]+")
+
+
 def words(text: str) -> set[str]:
+    """Comparable units of a memory: words in any script (\\w is Unicode-aware), and for
+    scripts without spaces, overlapping character pairs."""
     text = re.sub(r"^\[\d{4}-\d{2}-\d{2}\]\s*", "", text.lower())
-    tokens = (w.rstrip(".-") for w in re.findall(r"[a-z0-9][a-z0-9.+#-]*", text))  # "backups." -> "backups"
-    return {w for w in tokens if w not in _STOP and len(w) > 1}
+    out = set()
+    for run in _UNSPACED.findall(text):
+        if len(run) == 1:
+            out.add(run)
+        else:
+            out.update(run[i:i + 2] for i in range(len(run) - 1))
+    text = _UNSPACED.sub(" ", text)
+    for w in re.findall(r"[^\W_][\w.+#'-]*", text):
+        w = w.rstrip(".-'")  # "backups." -> "backups"
+        if w not in _STOP and len(w) > 1:
+            out.add(w)
+    return out
 
 
 def similarity(a: str, b: str) -> float:
@@ -267,7 +312,7 @@ def run_experiment(base: Settings, store: Store, exp_id: int, source: Source, *,
     for v, todo in plan:
         if not todo:
             continue
-        s = apply_overrides(base, v["overrides"])
+        s = variant_settings(base, v)
         x = s.extraction
         try:
             system = build_prompt(x.subject, x.max_memories, x.prompt_file or None, x.prompt or None)
@@ -323,7 +368,7 @@ def _save(store: Store, variant_id: int, conv: Conversation, cands: list[Candida
 # --------------------------------------------------------------------------- adopting a winner
 
 def adopt(store: Store, exp_id: int, variant_id: int, *, settings: bool = True, results: bool = False,
-          locked: set[str] | None = None) -> dict:
+          locked: set[str] | None = None, current: Settings | None = None) -> dict:
     """Make a variant the default. `settings` saves its overrides as the current settings
     (except ones set by environment variables); `results` moves its memories into the review
     queue and marks those conversations processed, so they are not extracted again."""
@@ -335,6 +380,13 @@ def adopt(store: Store, exp_id: int, variant_id: int, *, settings: bool = True, 
         ov = json.loads(v["overrides"])
         save = {k: val for k, val in ov.items() if k not in (locked or set())}
         out["settings_skipped"] = sorted(set(ov) - set(save))
+        if current is not None:
+            # These overrides were checked against the settings of the day the comparison was
+            # made. Check them again against today's, so adopting cannot leave extraction broken.
+            problem = settings_problem(apply_overrides(current, save))
+            if problem:
+                raise ValueError(f"adopting {v['label']} would leave settings that cannot work: {problem}. "
+                                 "Change Settings first, or run a new comparison.")
         store.save_settings(save)
         out["settings_saved"] = sorted(k for k in save if k not in SECRETS) + (
             ["(API key)"] if any(k in SECRETS for k in save) else [])

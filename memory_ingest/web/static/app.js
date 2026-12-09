@@ -453,6 +453,13 @@ $("#prompt-default").addEventListener("click", () => {
 const cmp = { id: null, exp: null, settings: null, models: [], lastRefresh: 0 };
 
 async function showCompare(id) {
+  if (id && id !== cmp.id) {
+    // Never show one comparison's content while the buttons act on another.
+    cmp.exp = null;
+    $("#cmpd-title").textContent = "Loading…";
+    for (const sel of ["#cmpd-meta", "#cmpd-sum-head", "#cmpd-sum", "#cmpd-convs"]) $(sel).replaceChildren();
+    $("#cmpd-resume").hidden = $("#cmpd-stop").hidden = $("#cmpd-progress").hidden = true;
+  }
   cmp.id = id;
   $("#compare-list").hidden = !!id;
   $("#compare-detail").hidden = !id;
@@ -516,7 +523,9 @@ function fillPlaceholders(card) {
 function addVariant() {
   const box = $("#cmp-variants");
   if (box.children.length >= 4) return toast("Up to four variants", true);
-  const letter = String.fromCharCode(65 + box.children.length);
+  // First letter no card is using, so removing and adding cards never repeats a label.
+  const used = new Set($$("#cmp-variants [data-key=label]").map((i) => i.value.trim()));
+  const letter = [..."ABCDEFGH"].find((l) => !used.has(l)) || "";
   const card = el("div", { class: "variant" },
     el("div", { class: "row between" },
       el("label", { class: "grow" }, "Label", el("input", { "data-key": "label", value: letter })),
@@ -569,14 +578,20 @@ function describeVariant(v) {
   return bits.join(" · ") || "current Settings";
 }
 
+let experimentSeq = 0;
 async function loadExperiment() {
+  // The user may switch comparisons while this request is out: only the newest request for
+  // the comparison still on screen may change the page (or its errors redirect it).
+  const seq = ++experimentSeq, id = cmp.id;
   let exp;
   try {
-    exp = await api(`/api/experiments/${cmp.id}`);
+    exp = await api(`/api/experiments/${id}`);
   } catch (e) {
+    if (seq !== experimentSeq || id !== cmp.id) return;
     toast(e.message, true);
     return showTab("compare");
   }
+  if (seq !== experimentSeq || id !== cmp.id) return;
   cmp.exp = exp;
   cmp.lastRefresh = Date.now();
   const p = exp.params || {};
@@ -700,6 +715,7 @@ $("#cmpd-resume").addEventListener("click", async () => {
   catch (e) { toast(e.message, true); }
 });
 $("#cmpd-delete").addEventListener("click", async () => {
+  if (!cmp.exp || cmp.exp.id !== cmp.id) return; // still loading
   if (!confirm("Delete this comparison and its results? Nothing in the review queue or memory store is affected.")) return;
   try { await api(`/api/experiments/${cmp.id}`, { method: "DELETE" }); showTab("compare"); }
   catch (e) { toast(e.message, true); }

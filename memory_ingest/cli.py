@@ -191,7 +191,8 @@ def cmd_compare(s: Settings, args) -> int:
             if not exp:
                 print(f"no comparison {exp_id}", file=sys.stderr)
                 return 1
-            source = open_source(exp["source_path"], exp["source_type"])
+            # --show works from saved results alone, even after the export is moved or deleted.
+            source = open_source(exp["source_path"], exp["source_type"]) if args.resume else None
         else:
             if not args.path or len(args.variant or []) < 2:
                 print("give an export PATH and at least two --variant options (or --resume/--show/--list)",
@@ -203,7 +204,7 @@ def cmd_compare(s: Settings, args) -> int:
                                        min_chars=args.min_chars, seed=args.seed)
             exp_id = cmp.create_experiment(store, args.name or "", source, sample, variants,
                                            {"strategy": args.strategy, "size": args.sample,
-                                            "min_chars": args.min_chars, "seed": args.seed})
+                                            "min_chars": args.min_chars, "seed": args.seed}, base=s)
             print(f"comparison {exp_id}: {len(sample)} conversations, {len(variants)} variants")
         if not args.show:
             def progress(ev):

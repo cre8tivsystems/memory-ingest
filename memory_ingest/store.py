@@ -105,6 +105,15 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")  # the web app reads while a job writes
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Bring databases created by earlier versions up to date."""
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(variants)")}
+        if "settings" not in cols:
+            # The settings in effect when a comparison was created (see compare.snapshot).
+            self.db.execute("ALTER TABLE variants ADD COLUMN settings TEXT")
+            self.db.commit()
 
     def close(self) -> None:
         self.db.close()

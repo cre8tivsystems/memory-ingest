@@ -45,6 +45,8 @@ def describe(ev: dict) -> str | None:
         return f"FAILED {ev['title'] or '(untitled)'}: {ev['error']} (retried next run)"
     if e == "failed":
         return f"FAILED candidate {ev['id']}: {ev['error']}"
+    if e == "already_done":
+        return f"Skipped {ev['title'] or '(untitled)'}: already processed elsewhere"
     if e == "skipped":
         return f"Skipped candidate {ev['id']}: no longer approved"
     if e == "changed":

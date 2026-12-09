@@ -65,7 +65,7 @@ def make_experiment(settings, store, variants=None):
         {"label": "qwen", "overrides": {"llm.model": "qwen"}},
         {"label": "gemma", "overrides": {"llm.model": "gemma", "extraction.max_memories": 5}},
     ]
-    return cmp.create_experiment(store, "test", src, sample, variants, {"strategy": "spread"}), src
+    return cmp.create_experiment(store, "test", src, sample, variants, {"strategy": "spread"}, base=settings), src
 
 
 def test_run_compare_summarize_rate_and_resume(settings):
@@ -257,3 +257,147 @@ def test_cli_variant_parsing(monkeypatch):
         cmp.parse_variant("colour=blue")
     with pytest.raises(ValueError, match="not set"):
         cmp.parse_variant("api_key_env=SURELY_NOT_SET_123")
+
+
+# ---------------------------------------------------------------- review fixes (PR #2)
+
+
+def test_resume_uses_the_settings_the_comparison_started_with(settings):
+    store = Store(settings.db)
+    settings.extraction.prompt = 'Prompt ONE for {subject}, at most {max_memories}. Reply {{"memories": []}}'
+    exp_id, src = make_experiment(settings, store)
+    calls = {"n": 0}
+
+    def stop_after_one():
+        calls["n"] += 1
+        return calls["n"] > 1
+
+    first = factory({})
+    cmp.run_experiment(settings, store, exp_id, src, llm_factory=first, should_stop=stop_after_one)
+    # Settings change between the stop and the resume...
+    settings.extraction.prompt = "Prompt TWO for {subject}, at most {max_memories}."
+    settings.extraction.max_memories = 3
+    second = factory({})
+    cmp.run_experiment(settings, store, exp_id, src, llm_factory=second)
+    systems = [s for llm in (*first.made.values(), *second.made.values()) for s in llm.systems]
+    assert len(systems) == 4
+    # ...but every result, before and after, used the settings of the day it was created.
+    assert all("Prompt ONE" in s for s in systems)
+    by_model = {m: [s for f in (first, second) if m in f.made for s in f.made[m].systems] for m in ("qwen", "gemma")}
+    assert by_model["qwen"] and all("at most 12" in s for s in by_model["qwen"])  # the snapshot's 12, not 3
+    assert by_model["gemma"] and all("at most 5" in s for s in by_model["gemma"])  # its own override still wins
+    store.close()
+
+
+def test_builtin_prompt_is_snapshotted_as_text(settings):
+    snap = cmp.snapshot(settings)
+    assert snap["extraction.prompt"] == cmp.DEFAULT_PROMPT and "llm.api_key" not in snap
+    assert snap["extraction.subject"] == "Alex"
+
+
+def test_old_databases_gain_the_snapshot_column(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE variants (id INTEGER PRIMARY KEY, experiment_id INTEGER, position INTEGER, "
+        "label TEXT, overrides TEXT, adopted_at TEXT)"
+    )
+    con.commit()
+    con.close()
+    store = Store(db)
+    assert "settings" in {r["name"] for r in store.db.execute("PRAGMA table_info(variants)")}
+    store.close()
+
+
+def test_adopting_checks_the_settings_it_would_leave(settings):
+    store = Store(settings.db)
+    exp_id, src = make_experiment(
+        settings,
+        store,
+        [
+            {"label": "big-overlap", "overrides": {"extraction.overlap_chars": 8000}},
+            {"label": "B", "overrides": {"llm.model": "b"}},
+        ],
+    )
+    vid = cmp.get_variants(store, exp_id)[0]["id"]
+    settings.extraction.chunk_chars, settings.extraction.overlap_chars = 6000, 4000  # Settings changed since
+    with pytest.raises(ValueError, match="overlap"):
+        cmp.adopt(store, exp_id, vid, settings=True, current=settings)
+    assert store.saved_settings() == {}  # nothing half-saved
+    settings.extraction.chunk_chars = 48_000
+    assert cmp.adopt(store, exp_id, vid, settings=True, current=settings)["settings_saved"] == [
+        "extraction.overlap_chars"
+    ]
+    store.close()
+
+
+def test_extraction_skips_conversations_finished_while_it_ran(settings):
+    """If another path (adopting a comparison) finishes a conversation while the model is
+    working on it, the extraction keeps the other path's memories instead of adding its own."""
+    from memory_ingest.jobs import run_extract
+
+    store = Store(settings.db)
+    other = Store(settings.db)
+    src = open_source(FIXTURES / "claude_export")
+    conv = next(c for c in src.conversations() if c.title == "Choosing a NAS")
+
+    class Interrupted(FakeLLM):
+        def chat(self, system, user):
+            if "Choosing a NAS" in user:
+                other.mark(conv.key, 0, conv.title, "done", 3)  # adopted meanwhile
+            return super().chat(system, user)
+
+    events = []
+    stats = run_extract(
+        settings, src, store, llm=Interrupted({"Choosing a NAS": NAS_A}), include_notes=False, progress=events.append
+    )
+    assert stats.candidates_added == 0
+    assert any(e["event"] == "already_done" and e["title"] == "Choosing a NAS" for e in events)
+    other.close()
+    store.close()
+
+
+def test_similarity_handles_any_language():
+    zh = "布莱克购买了一台QNAP NAS用于家庭备份。"
+    assert cmp.similarity(zh, zh) == 1.0
+    assert cmp.similarity(zh, "布莱克购买了QNAP NAS做家庭备份。") >= cmp.MATCH_THRESHOLD
+    assert cmp.similarity(zh, "布莱克喜欢早上喝茶。") < cmp.MATCH_THRESHOLD
+    ru = "Блейк купил QNAP для резервных копий."
+    assert cmp.similarity(ru, "Блейк купил QNAP для резервных копий дома.") >= cmp.MATCH_THRESHOLD
+    assert "блейк" in cmp.words(ru)
+    assert cmp.similarity("Café crème", "café crème!") == 1.0
+
+
+def test_cli_show_works_after_the_export_is_gone(tmp_path, monkeypatch, capsys):
+    import shutil
+
+    from memory_ingest import cli, jobs
+
+    export = tmp_path / "export"
+    shutil.copytree(FIXTURES / "claude_export", export)
+    monkeypatch.setattr(jobs, "_default_llm", factory({"a": {"Choosing a NAS": NAS_A}}))
+    db = str(tmp_path / "c.db")
+    assert (
+        cli.main(
+            [
+                "--db",
+                db,
+                "compare",
+                str(export),
+                "--min-chars",
+                "0",
+                "--variant",
+                "label=a,model=a",
+                "--variant",
+                "label=b,model=b",
+            ]
+        )
+        == 0
+    )
+    shutil.rmtree(export)
+    report = tmp_path / "r.md"
+    assert cli.main(["--db", db, "compare", "--show", "1", "--report", str(report)]) == 0
+    assert "Alex bought a QNAP TS-464" in report.read_text()
+    assert cli.main(["--db", db, "compare", "--resume", "1"]) == 2  # resuming does need the export
