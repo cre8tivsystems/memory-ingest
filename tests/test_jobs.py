@@ -121,3 +121,49 @@ def test_cli_end_to_end_without_llm(tmp_path, memory_server, capsys, monkeypatch
     assert len(server.store) == len(rows)
     assert main(["--db", db, "list", "--status", "loaded"]) == 0
     assert "loaded: %d" % len(rows) in capsys.readouterr().out
+
+
+def test_load_rereads_rows_and_keeps_mid_load_edits(settings, memory_server):
+    """A candidate rejected or edited after the load started is not written from a stale copy."""
+    url, server = memory_server
+    store = Store(settings.db)
+    run_extract(settings, open_source(FIXTURES / "claude_export"), store, include_conversations=False)
+    a, b, c = [r["id"] for r in store.candidates("pending")[:3]]
+    store.set_status([a, b, c], "approved")
+    inner = open_destination("mcp-memory-service", url, "test-key")
+    other = Store(settings.db)  # a second connection, like the web app's
+
+    class Meddler:
+        def check(self):
+            return "ok"
+
+        def find_similar(self, content):
+            return None
+
+        def store(self, cand, tags):
+            if cand.content == store.get(a)["content"]:
+                other.set_status([b], "rejected")                # rejected before its turn
+                other.edit(a, content="Edited while it was being written.")  # edited mid-write
+            return inner.store(cand, tags)
+
+    stats = run_load(settings, store, Meddler())
+    assert stats.loaded == 2  # a (old text) and c; b skipped
+    assert store.get(b)["status"] == "rejected"
+    assert store.get(c)["status"] == "loaded"
+    assert store.get(a)["status"] == "approved"  # stays approved so the edit goes next time
+    run_load(settings, store, inner)
+    assert server.store[-1]["content"] == "Edited while it was being written."
+    assert store.get(a)["status"] == "loaded"
+    other.close()
+    store.close()
+
+
+def test_symlinked_files_outside_root_are_ignored(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "conversations.json").write_text((FIXTURES / "chatgpt" / "conversations.json").read_text())
+    root = tmp_path / "root"
+    (root / "export").mkdir(parents=True)
+    (root / "export" / "conversations.json").symlink_to(outside / "conversations.json")
+    assert len(list(open_source(root / "export", "chatgpt-export").conversations())) == 1
+    assert list(open_source(root / "export", "chatgpt-export", root=root).conversations()) == []

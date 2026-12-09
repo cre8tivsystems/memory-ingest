@@ -20,6 +20,7 @@ services:
       # LLM_API_KEY: ${LLM_API_KEY}
       # MEMORY_INGEST_SUBJECT: Alex
       # MEMORY_INGEST_UI_TOKEN: ${MEMORY_INGEST_UI_TOKEN}     # required if you publish beyond localhost
+      # MEMORY_INGEST_ALLOWED_HOSTS: nas.lan                  # other names you open it by
     extra_hosts:
       - host.docker.internal:host-gateway
 

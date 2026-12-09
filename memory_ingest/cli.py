@@ -187,9 +187,13 @@ def cmd_serve(s: Settings, args) -> int:
         os.environ["MEMORY_INGEST_IMPORT_DIR"] = args.import_dir
     if args.db:
         os.environ["MEMORY_INGEST_DB"] = args.db
-    if args.host not in ("127.0.0.1", "localhost", "::1") and not os.environ.get("MEMORY_INGEST_UI_TOKEN"):
-        print("warning: listening beyond this machine without MEMORY_INGEST_UI_TOKEN set; "
-              "anyone who can reach this port can use it", file=sys.stderr)
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        if not os.environ.get("MEMORY_INGEST_UI_TOKEN"):
+            print("warning: listening beyond this machine without MEMORY_INGEST_UI_TOKEN set; "
+                  "anyone who can reach this port can use it", file=sys.stderr)
+        if not os.environ.get("MEMORY_INGEST_ALLOWED_HOSTS"):
+            print("note: only requests to localhost are answered; to open it by another name, "
+                  "set MEMORY_INGEST_ALLOWED_HOSTS", file=sys.stderr)
     print(f"memory-ingest web interface on http://{args.host}:{args.port}")
     uvicorn.run(create_app(args.config), host=args.host, port=args.port, log_level="warning")
     return 0

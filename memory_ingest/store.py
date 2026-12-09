@@ -168,6 +168,14 @@ class Store:
         self.db.commit()
         return n
 
+    def mark_loaded(self, cid: int, expected_hash: str, destination_id: str) -> bool:
+        """Mark loaded only if the content is still what was written."""
+        n = self.db.execute(
+            "UPDATE candidates SET status='loaded', note='', destination_id=?, updated_at=? "
+            "WHERE id=? AND hash=? AND status='approved'", (destination_id, now(), cid, expected_hash)).rowcount
+        self.db.commit()
+        return n == 1
+
     def edit(self, cid: int, content: str | None = None, tags: list[str] | None = None,
              memory_type: str | None = None) -> None:
         row = self.db.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone()

@@ -41,7 +41,11 @@ class ExtractStats:
 def run_extract(settings: Settings, source: Source, store: Store, *, limit: int | None = None,
                 include_notes: bool = True, include_conversations: bool = True,
                 auto_approve: bool = False, llm: LLMClient | None = None,
+                llm_factory: Callable[[], LLMClient] | None = None,
                 progress: Progress = _noop, should_stop: Callable[[], bool] = _never) -> ExtractStats:
+    """`llm` or `llm_factory` supplies the model; the factory is only called if some
+    conversation still needs extracting, so an offline model does not block importing
+    saved memories or re-running a finished export."""
     stats = ExtractStats()
     status = "approved" if auto_approve else "pending"
     x = settings.extraction
@@ -53,10 +57,6 @@ def run_extract(settings: Settings, source: Source, store: Store, *, limit: int 
         todo = [c for c in convs if not store.is_done(c.key)]
         if limit:
             todo = todo[:limit]
-    if todo and llm is None:
-        e = settings.llm
-        llm = LLMClient(e.base_url, e.api_key, e.model, temperature=e.temperature,
-                        max_tokens=e.max_tokens, timeout=e.timeout, json_mode=e.json_mode)
     run_id = store.start_run(str(source.path), source.name, llm.model if llm else None)
 
     if include_notes:
@@ -69,6 +69,14 @@ def run_extract(settings: Settings, source: Source, store: Store, *, limit: int 
             stats.candidates_added += n
         progress({"event": "notes", "added": stats.notes})
 
+    if todo and llm is None:
+        try:
+            llm = llm_factory() if llm_factory else _default_llm(settings)
+        except Exception:
+            store.finish_run(run_id, stats.__dict__)
+            raise
+        store.db.execute("UPDATE runs SET model=? WHERE id=?", (llm.model, run_id))
+        store.db.commit()
     progress({"event": "start", "todo": len(todo), "total": stats.conversations_total,
               "model": llm.model if llm else None})
     for i, conv in enumerate(todo, 1):
@@ -97,6 +105,12 @@ def run_extract(settings: Settings, source: Source, store: Store, *, limit: int 
     return stats
 
 
+def _default_llm(settings: Settings) -> LLMClient:
+    e = settings.llm
+    return LLMClient(e.base_url, e.api_key, e.model, temperature=e.temperature,
+                     max_tokens=e.max_tokens, timeout=e.timeout, json_mode=e.json_mode)
+
+
 @dataclass
 class LoadStats:
     loaded: int = 0
@@ -113,17 +127,23 @@ def run_load(settings: Settings, store: Store, destination: Destination, *, dry_
     stats = LoadStats()
     extra = list(extra_tags or []) + ["memory-ingest"]
     threshold = settings.destination.dedupe_threshold
-    rows = store.candidates(status="approved")
-    progress({"event": "start", "todo": len(rows), "dry_run": dry_run})
-    for i, row in enumerate(rows, 1):
+    ids = [r["id"] for r in store.candidates(status="approved")]
+    progress({"event": "start", "todo": len(ids), "dry_run": dry_run})
+    for i, cid in enumerate(ids, 1):
         if should_stop():
             stats.stopped = True
             break
+        # Re-read just before writing: the candidate may have been edited, rejected or sent
+        # back to review since the load started.
+        row = store.get(cid)
+        if row is None or row["status"] != "approved":
+            progress({"event": "skipped", "index": i, "todo": len(ids), "id": cid})
+            continue
         cand = row_to_candidate(row)
         tags = extra + ([f"date:{cand.date[:7]}"] if cand.date else [])
         if dry_run:
             stats.would_load += 1
-            progress({"event": "would_load", "index": i, "todo": len(rows), "id": row["id"],
+            progress({"event": "would_load", "index": i, "todo": len(ids), "id": row["id"],
                       "content": cand.content, "tags": sorted(set(cand.tags + tags))})
             continue
         try:
@@ -132,7 +152,7 @@ def run_load(settings: Settings, store: Store, destination: Destination, *, dry_
                 if similar and similar.score >= threshold:
                     store.set_status([row["id"]], "duplicate", f"{similar.score:.2f} similar to: {similar.content[:200]}")
                     stats.duplicates += 1
-                    progress({"event": "duplicate", "index": i, "todo": len(rows), "id": row["id"]})
+                    progress({"event": "duplicate", "index": i, "todo": len(ids), "id": row["id"]})
                     continue
             dest_id = destination.store(cand, tags)
         except PermissionError:
@@ -142,10 +162,13 @@ def run_load(settings: Settings, store: Store, destination: Destination, *, dry_
         except Exception as e:
             store.set_status([row["id"]], "failed", str(e)[:500])
             stats.failed += 1
-            progress({"event": "failed", "index": i, "todo": len(rows), "id": row["id"], "error": str(e)})
+            progress({"event": "failed", "index": i, "todo": len(ids), "id": row["id"], "error": str(e)})
             continue
-        store.set_status([row["id"]], "loaded", destination_id=dest_id)
+        if not store.mark_loaded(row["id"], row["hash"], dest_id):
+            # Edited while this memory was being written: the store has the old text. Leave
+            # it approved, so the next load sends the edited text.
+            progress({"event": "changed", "index": i, "todo": len(ids), "id": row["id"]})
         stats.loaded += 1
-        progress({"event": "loaded", "index": i, "todo": len(rows), "id": row["id"]})
+        progress({"event": "loaded", "index": i, "todo": len(ids), "id": row["id"]})
     progress({"event": "done", "stats": stats.__dict__})
     return stats

@@ -33,6 +33,10 @@ def describe(ev: dict) -> str | None:
         return f"FAILED {ev['title'] or '(untitled)'}: {ev['error']} (retried next run)"
     if e == "failed":
         return f"FAILED candidate {ev['id']}: {ev['error']}"
+    if e == "skipped":
+        return f"Skipped candidate {ev['id']}: no longer approved"
+    if e == "changed":
+        return f"Candidate {ev['id']} was edited while loading; it stays approved so the edit is sent next time"
     if e == "duplicate":
         return f"Skipped candidate {ev['id']}: already in the memory store"
     return None
@@ -49,17 +53,21 @@ class JobRunner:
     def busy(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
-    def start(self, kind: str, label: str, fn: JobFn) -> dict:
+    def start(self, kind: str, label: str, fn: JobFn, **meta) -> dict:
         with self._lock:
             if self.busy:
                 raise RuntimeError(f"a {self.job['kind']} job is already running")
             self._stop.clear()
             self.job = {"id": next(_ids), "kind": kind, "label": label, "status": "running",
                         "started_at": _now(), "finished_at": None, "index": 0, "todo": None,
-                        "log": deque(maxlen=300), "stats": None, "error": None}
+                        "log": deque(maxlen=300), "stats": None, "error": None, **meta}
             self._thread = threading.Thread(target=self._run, args=(fn,), daemon=True, name=f"job-{kind}")
             self._thread.start()
             return self.snapshot()
+
+    def running(self, kind: str, **meta) -> bool:
+        """True while a job of this kind (and matching metadata) is running."""
+        return self.busy and self.job["kind"] == kind and all(self.job.get(k) == v for k, v in meta.items())
 
     def stop(self) -> bool:
         if not self.busy:

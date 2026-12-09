@@ -64,7 +64,7 @@ class ChatGPTExport(Source):
         return any(_looks_like_chatgpt(f) for f in _files(path))
 
     def conversations(self) -> Iterator[Conversation]:
-        for f in _files(self.path):
+        for f in self.contained(_files(self.path)):
             if not _looks_like_chatgpt(f):
                 continue
             for c in json.loads(f.read_text(encoding="utf-8")):

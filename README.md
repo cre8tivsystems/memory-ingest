@@ -68,9 +68,11 @@ Open http://localhost:8765, then:
 mcp-memory-service. Inside Docker, reach a model on the host at
 `http://host.docker.internal:<port>/v1`.
 
-The interface has no accounts. It is published on `127.0.0.1` only in the examples above;
-if you expose it to a network, set `MEMORY_INGEST_UI_TOKEN` and the browser will ask for it
-(any user name, the token as password).
+The interface has no accounts. It is published on `127.0.0.1` only in the examples above, and
+it answers only requests addressed to `localhost`, `127.0.0.1` or `[::1]`. To open it under
+another name (say `http://nas.lan:8765`), add that name to `MEMORY_INGEST_ALLOWED_HOSTS`, and
+also set `MEMORY_INGEST_UI_TOKEN` so the browser asks for it (any user name, the token as
+password).
 
 ## Quick start: command line
 
@@ -126,6 +128,7 @@ variables, overridden by command-line flags.
 | `MEMORY_INGEST_DB` | the local state database (default `./memory-ingest.db`) |
 | `MEMORY_INGEST_IMPORT_DIR` | web interface: the folder whose exports can be picked |
 | `MEMORY_INGEST_UI_TOKEN` | web interface: require this token (HTTP Basic password) |
+| `MEMORY_INGEST_ALLOWED_HOSTS` | web interface: extra host names it may be reached by, comma-separated (localhost always works) |
 
 In the web interface, settings saved on the Settings page are stored in the state database.
 A setting given by an environment variable always wins and shows as locked.
@@ -149,8 +152,10 @@ proposed memories and any API keys saved from the Settings page, so keep it some
 (in Docker it lives in the `/data` volume; `.gitignore` excludes it). Prefer environment
 variables for keys if you'd rather not store them.
 
-The web interface only lets you pick exports inside its import folder, never shows saved API
-keys, and refuses requests that do not come from its own page.
+The web interface only reads exports inside its import folder (links pointing outside it are
+ignored), never shows saved API keys, refuses requests addressed to host names it does not
+know (which blocks DNS-rebinding attacks from web pages), and refuses changes that do not
+come from its own page.
 
 ## Roadmap
 

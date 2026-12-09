@@ -64,7 +64,7 @@ class ClaudeCodeSessions(Source):
         return False
 
     def conversations(self) -> Iterator[Conversation]:
-        for f in _session_files(self.path):
+        for f in self.contained(_session_files(self.path)):
             messages, first_ts, last_ts, cwd, title = [], "", "", "", ""
             with f.open(encoding="utf-8", errors="replace") as fh:
                 for line in fh:

@@ -36,7 +36,7 @@ class ClaudeExport(Source):
     # ------------------------------------------------------------------ conversations
 
     def conversations(self) -> Iterator[Conversation]:
-        for f in _find(self.path, "conversations-*/conversations.json"):
+        for f in self.contained(_find(self.path, "conversations-*/conversations.json")):
             for c in json.loads(f.read_text(encoding="utf-8")):
                 messages = []
                 for m in c.get("chat_messages") or []:
@@ -65,7 +65,7 @@ class ClaudeExport(Source):
                 yield note
 
     def _all_notes(self) -> Iterator[Note]:
-        files = _find(self.path, "memories-*/memories/*.json")
+        files = self.contained(_find(self.path, "memories-*/memories/*.json"))
         if not files:
             return
         data = json.loads(files[0].read_text(encoding="utf-8"))
@@ -113,7 +113,7 @@ class ClaudeExport(Source):
 
     def _project_names(self) -> dict[str, str]:
         names = {}
-        for f in _find(self.path, "projects-*/projects/*.json"):
+        for f in self.contained(_find(self.path, "projects-*/projects/*.json")):
             try:
                 p = json.loads(f.read_text(encoding="utf-8"))
                 names[p["uuid"]] = p.get("name") or "project"

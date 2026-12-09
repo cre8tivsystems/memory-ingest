@@ -2,6 +2,10 @@
 
 Security model: meant for one person on a trusted machine or network.
 - Binds to 127.0.0.1 by default (`memory-ingest serve`).
+- Answers only requests addressed to an allowed host name (localhost by default; add more
+  with MEMORY_INGEST_ALLOWED_HOSTS). This stops DNS rebinding: a web page whose own host
+  name is pointed at 127.0.0.1 still sends its own name in the Host header, and is refused.
+  Requests that change something must also come from an allowed Origin, if they name one.
 - Set MEMORY_INGEST_UI_TOKEN to require HTTP Basic auth (any user name, the token as password).
 - Every request that changes something must carry `X-Requested-With: memory-ingest`, which
   a cross-site form or image cannot send, so other web pages cannot drive this API.
@@ -28,13 +32,24 @@ from ..destinations import DESTINATIONS, Destination, open_destination
 from ..jobs import run_extract, run_load
 from ..llm import LLMClient
 from ..models import MEMORY_TYPES
-from ..pipeline import DEFAULT_PROMPT, model_inputs
+from ..pipeline import DEFAULT_PROMPT, build_prompt, model_inputs
 from ..sources import BY_NAME, open_source
 from ..store import STATUSES, Store
 from .runner import JobRunner
 
 STATIC = Path(__file__).parent / "static"
 CSRF_HEADER = "x-requested-with"
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def _hostname(value: str) -> str:
+    """Host name from a Host header or an Origin URL, without port or brackets."""
+    value = value.strip().lower()
+    if "://" in value:
+        value = value.split("://", 1)[1].split("/", 1)[0]
+    if value.startswith("["):  # [::1]:8765
+        return value[1:value.find("]")] if "]" in value else value
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
 
 
 def _row(r) -> dict:
@@ -46,9 +61,13 @@ def _row(r) -> dict:
 def create_app(config_path: str | None = None, *,
                llm_factory: Callable[[Settings], LLMClient] | None = None,
                destination_factory: Callable[[Settings], Destination] | None = None,
-               ui_token: str | None = None) -> FastAPI:
+               ui_token: str | None = None, allowed_hosts: list[str] | None = None) -> FastAPI:
     base = load_settings(config_path)
     token = ui_token if ui_token is not None else os.environ.get("MEMORY_INGEST_UI_TOKEN", "")
+    if allowed_hosts is None:
+        extra = os.environ.get("MEMORY_INGEST_ALLOWED_HOSTS", "")
+        allowed_hosts = [h.strip() for h in extra.split(",") if h.strip()]
+    hosts = {h.lower() for h in [*LOCAL_HOSTS, *allowed_hosts]}
     runner = JobRunner()
 
     def make_llm(s: Settings) -> LLMClient:
@@ -92,6 +111,15 @@ def create_app(config_path: str | None = None, *,
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
+        if request.url.path != "/api/health":
+            host = _hostname(request.headers.get("host", ""))
+            if "*" not in hosts and host not in hosts:
+                return JSONResponse({"detail": f"host {host!r} is not allowed; add it to "
+                                               "MEMORY_INGEST_ALLOWED_HOSTS"}, status_code=421)
+            origin = request.headers.get("origin")
+            if origin and request.method not in ("GET", "HEAD", "OPTIONS") and \
+                    "*" not in hosts and _hostname(origin) not in hosts:
+                return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
         if token and request.url.path != "/api/health":
             ok = False
             auth = request.headers.get("authorization", "")
@@ -152,6 +180,10 @@ def create_app(config_path: str | None = None, *,
                 raise HTTPException(400, f"{k}: invalid value {v!r}") from None
         st = store()
         try:
+            merged = {**st.saved_settings(), **{k: v for k, v in clean.items() if v is not None}}
+            problem = _settings_problem(effective_settings(config_path, merged))
+            if problem:
+                raise HTTPException(400, problem)
             st.save_settings(clean)
         finally:
             st.close()
@@ -195,7 +227,7 @@ def create_app(config_path: str | None = None, *,
     def preview_source(path: str, source_type: str = "auto"):
         s = settings()
         try:
-            src = open_source(inside_root(s, path), source_type)
+            src = open_source(inside_root(s, path), source_type, root=import_root(s))
             convs = list(src.conversations())
             notes = sum(1 for _ in src.notes())
         except (ValueError, FileNotFoundError) as e:
@@ -227,24 +259,19 @@ def create_app(config_path: str | None = None, *,
         s = settings()
         path = inside_root(s, body.get("path") or ".")
         try:
-            src = open_source(path, body.get("source_type") or "auto")
+            src = open_source(path, body.get("source_type") or "auto", root=import_root(s))
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
         limit = body.get("limit") or None
         include_conversations = body.get("include_conversations", True)
-        llm = None
-        if include_conversations:
-            try:
-                llm = llm_factory(s)
-            except Exception as e:
-                raise HTTPException(400, f"cannot reach the model: {e}") from None
 
         def job(progress, should_stop):
             st = Store(base.db)  # this thread's own connection
             try:
+                # The model is only contacted if a conversation still needs extracting.
                 run_extract(s, src, st, limit=limit, include_notes=body.get("include_notes", True),
                             include_conversations=include_conversations,
-                            auto_approve=bool(body.get("auto_approve")), llm=llm,
+                            auto_approve=bool(body.get("auto_approve")), llm_factory=lambda: llm_factory(s),
                             progress=progress, should_stop=should_stop)
             finally:
                 st.close()
@@ -270,7 +297,7 @@ def create_app(config_path: str | None = None, *,
                 st.close()
 
         try:
-            return {"job": runner.start("load", "Dry run" if dry else "Load approved memories", job)}
+            return {"job": runner.start("load", "Dry run" if dry else "Load approved memories", job, dry_run=dry)}
         except RuntimeError as e:
             raise HTTPException(409, str(e)) from None
 
@@ -297,8 +324,13 @@ def create_app(config_path: str | None = None, *,
         finally:
             st.close()
 
+    def refuse_during_load():
+        if runner.running("load", dry_run=False):
+            raise HTTPException(409, "memories are being loaded; review changes are paused until it finishes or is stopped")
+
     @app.patch("/api/candidates/{cid}")
     def edit_candidate(cid: int, body: dict = Body(...)):
+        refuse_during_load()
         st = store()
         try:
             if not st.get(cid):
@@ -330,6 +362,7 @@ def create_app(config_path: str | None = None, *,
     @app.post("/api/candidates/bulk")
     def bulk_status(body: dict = Body(...)):
         """Set a status on candidate ids, or on everything matching a filter."""
+        refuse_during_load()
         new = body.get("status")
         if new not in ("pending", "approved", "rejected"):
             raise HTTPException(400, "status must be pending, approved or rejected")
@@ -378,6 +411,29 @@ def create_app(config_path: str | None = None, *,
         return FileResponse(STATIC / "index.html")
 
     return app
+
+
+def _settings_problem(s: Settings) -> str | None:
+    x = s.extraction
+    if x.chunk_chars < 2000:
+        return "Chunk size must be at least 2000 characters"
+    if not 0 <= x.overlap_chars < x.chunk_chars:
+        return (f"Chunk overlap ({x.overlap_chars}) must be smaller than the chunk size "
+                f"({x.chunk_chars})")
+    if x.max_memories < 1:
+        return "Most memories per model call must be at least 1"
+    if not 0 <= s.llm.temperature <= 2:
+        return "Temperature must be between 0 and 2"
+    if s.llm.max_tokens < 256 or s.llm.timeout < 1:
+        return "Max output tokens must be at least 256 and the timeout at least 1 second"
+    if not 0 <= s.destination.dedupe_threshold <= 1:
+        return "Duplicate threshold must be between 0 and 1"
+    if x.prompt.strip():
+        try:
+            build_prompt(x.subject, x.max_memories, prompt=x.prompt)
+        except ValueError as e:
+            return str(e)
+    return None
 
 
 def _safe_detect(cls, path: Path) -> bool:

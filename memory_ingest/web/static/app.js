@@ -185,9 +185,12 @@ $("#job-stop").addEventListener("click", async () => {
 
 // ------------------------------------------------------------------ review tab
 
+let countsSeq = 0;
 async function refreshCounts() {
+  const seq = ++countsSeq;
   try {
     const s = await api(`/api/candidates/stats?status=${encodeURIComponent($("#f-status").value)}`);
+    if (seq !== countsSeq) return s; // a newer refresh owns the filter controls
     const badge = $("#pending-badge");
     badge.hidden = !s.counts.pending;
     badge.textContent = s.counts.pending;
@@ -215,14 +218,23 @@ async function loadReview() {
   loadQueue();
 }
 
+let queueSeq = 0;
 async function loadQueue() {
+  const seq = ++queueSeq; // only the newest request may update the table
   const f = filters();
   const qs = new URLSearchParams({ ...f, offset: state.page.offset, limit: state.page.limit });
   let data;
   try {
     data = await api(`/api/candidates?${qs}`);
   } catch (e) {
-    return toast(e.message, true);
+    if (seq === queueSeq) toast(e.message, true);
+    return;
+  }
+  if (seq !== queueSeq) return;
+  if (!data.items.length && data.total > 0 && state.page.offset >= data.total) {
+    // The last item on this page was just reviewed away: go to the last page that has items.
+    state.page.offset = Math.floor((data.total - 1) / state.page.limit) * state.page.limit;
+    return loadQueue();
   }
   state.page.total = data.total;
   const body = $("#queue");
@@ -330,10 +342,10 @@ for (const b of $$("[data-bulk]")) {
   });
 }
 
-function filterChanged() {
+async function filterChanged() {
   state.page.offset = 0;
   state.selected.clear();
-  refreshCounts();
+  await refreshCounts(); // may clear a tag that no longer applies: fetch rows with the final filters
   loadQueue();
 }
 $("#f-status").addEventListener("change", filterChanged);

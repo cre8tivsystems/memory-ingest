@@ -33,7 +33,7 @@ def make_client(llm=None, dest_url=None, **kw):
     app = create_app(llm_factory=lambda s: llm or FakeLLM({"Choosing a NAS": NAS}),
                      destination_factory=(lambda s: open_destination("mcp-memory-service", dest_url, s.destination.api_key))
                      if dest_url else None, **kw)
-    return TestClient(app), app
+    return TestClient(app, base_url="http://localhost:8765"), app
 
 
 def wait(app):
@@ -173,13 +173,16 @@ def test_failures_are_reported_not_hidden(env):
     assert c.get("/api/errors").json()["items"][0]["title"] == "Choosing a NAS"
 
 
-def test_bad_prompt_fails_the_job_with_a_clear_message(env):
-    c, app = make_client()
-    c.put("/api/settings", headers=H, json={"extraction.prompt": "Bad {placeholder}"})
-    c.post("/api/jobs/extract", headers=H, json={"path": "claude-2026"})
-    wait(app)
-    job = c.get("/api/jobs/current").json()["job"]
-    assert job["status"] == "error" and "placeholder" in job["error"]
+def test_settings_that_would_break_extraction_are_refused(env):
+    c, _ = make_client()
+    r = c.put("/api/settings", headers=H, json={"extraction.chunk_chars": 3000})  # default overlap is 4000
+    assert r.status_code == 400 and "overlap" in r.json()["detail"]
+    assert c.get("/api/settings").json()["settings"]["extraction.chunk_chars"]["value"] == 48000  # nothing saved
+    assert c.put("/api/settings", headers=H, json={"extraction.chunk_chars": 3000,
+                                                   "extraction.overlap_chars": 500}).status_code == 200
+    r = c.put("/api/settings", headers=H, json={"extraction.prompt": "Bad {placeholder}"})
+    assert r.status_code == 400 and "placeholder" in r.json()["detail"]
+    assert c.put("/api/settings", headers=H, json={"destination.dedupe_threshold": 2}).status_code == 400
 
 
 def test_connection_checks(env, memory_server):
@@ -191,3 +194,120 @@ def test_connection_checks(env, memory_server):
     c.put("/api/settings", headers=H, json={"destination.api_key": "test-key"})
     assert c.post("/api/check/destination", headers=H).json()["ok"] is True
     assert c.post("/api/check/llm", headers=H).json()["ok"] is True
+
+
+# ---------------------------------------------------------------- review fixes (PR #1)
+
+def test_dns_rebinding_is_refused(env):
+    """A page served from evil.example whose DNS is re-pointed at 127.0.0.1 still sends
+    Host: evil.example, so it must not be able to read or change anything."""
+    app = create_app(llm_factory=lambda s: FakeLLM())
+    evil = TestClient(app, base_url="http://evil.example:8765")
+    assert evil.get("/api/candidates").status_code == 421
+    assert evil.get("/").status_code == 421
+    assert evil.put("/api/settings", headers=H, json={"extraction.subject": "x"}).status_code == 421
+    assert evil.get("/api/health").status_code == 200  # liveness only, no data
+
+    for base in ("http://localhost:8765", "http://127.0.0.1:8765", "http://[::1]:8765"):
+        assert TestClient(app, base_url=base).get("/api/meta").status_code == 200
+
+    local = TestClient(app, base_url="http://localhost:8765")
+    r = local.put("/api/settings", headers={**H, "Origin": "http://evil.example:8765"}, json={"extraction.subject": "x"})
+    assert r.status_code == 403
+    assert local.put("/api/settings", headers={**H, "Origin": "http://localhost:8765"},
+                     json={"extraction.subject": "x"}).status_code == 200
+
+
+def test_extra_allowed_hosts(env, monkeypatch):
+    monkeypatch.setenv("MEMORY_INGEST_ALLOWED_HOSTS", "nas.lan, memory.example.com")
+    app = create_app(llm_factory=lambda s: FakeLLM())
+    assert TestClient(app, base_url="http://nas.lan:8765").get("/api/meta").status_code == 200
+    assert TestClient(app, base_url="https://memory.example.com").get("/api/meta").status_code == 200
+    assert TestClient(app, base_url="http://other.lan:8765").get("/api/meta").status_code == 421
+
+
+def test_review_changes_are_paused_during_a_real_load(env, memory_server):
+    import threading
+
+    url, server = memory_server
+    gate, entered = threading.Event(), threading.Event()
+
+    class SlowStore:
+        def __init__(self):
+            self.inner = open_destination("mcp-memory-service", url, "test-key")
+
+        def check(self):
+            return "ok"
+
+        def find_similar(self, content):
+            return None
+
+        def store(self, cand, tags):
+            entered.set()
+            gate.wait(5)
+            return self.inner.store(cand, tags)
+
+    app = create_app(llm_factory=lambda s: FakeLLM(), destination_factory=lambda s: SlowStore())
+    c = TestClient(app, base_url="http://localhost:8765")
+    c.post("/api/jobs/extract", headers=H, json={"path": "claude-2026", "include_conversations": False})
+    wait(app)
+    ids = [i["id"] for i in c.get("/api/candidates", params={"limit": 3}).json()["items"]]
+    c.post("/api/candidates/bulk", headers=H, json={"status": "approved", "ids": ids})
+
+    c.post("/api/jobs/load", headers=H, json={})
+    assert entered.wait(5)
+    assert c.patch(f"/api/candidates/{ids[2]}", headers=H, json={"status": "rejected"}).status_code == 409
+    assert c.patch(f"/api/candidates/{ids[2]}", headers=H, json={"content": "changed text"}).status_code == 409
+    assert c.post("/api/candidates/bulk", headers=H, json={"status": "pending", "ids": ids}).status_code == 409
+    gate.set()
+    wait(app)
+    assert c.get("/api/candidates/stats").json()["counts"]["loaded"] == 3
+    assert c.patch(f"/api/candidates/{ids[0]}", headers=H, json={"status": "pending"}).status_code == 409  # loaded
+    other = c.get("/api/candidates", params={"status": "pending", "limit": 1}).json()["items"][0]["id"]
+    assert c.patch(f"/api/candidates/{other}", headers=H, json={"status": "rejected"}).status_code == 200
+
+
+def test_links_out_of_the_import_folder_are_not_followed(env, tmp_path):
+    outside = tmp_path / "private"
+    shutil.copytree(FIXTURES / "chatgpt", outside)
+    linked = env / "imports" / "linked-chatgpt"
+    linked.mkdir()
+    (linked / "conversations.json").symlink_to(outside / "conversations.json")
+    c, app = make_client()
+    p = c.get("/api/sources/preview", params={"path": "linked-chatgpt", "source_type": "chatgpt-export"}).json()
+    assert p["conversations"] == 0
+    c.post("/api/jobs/extract", headers=H, json={"path": "linked-chatgpt", "source_type": "chatgpt-export"})
+    wait(app)
+    assert c.get("/api/candidates/stats").json()["counts"]["pending"] == 0
+    # A link that stays inside the import folder is fine.
+    inside = env / "imports" / "inside-link"
+    inside.mkdir()
+    (inside / "conversations.json").symlink_to(env / "imports" / "chatgpt" / "conversations.json")
+    assert c.get("/api/sources/preview", params={"path": "inside-link"}).json()["conversations"] == 1
+
+
+def test_offline_model_does_not_block_saved_memories_or_finished_exports(env):
+    calls = []
+
+    def offline(s):
+        calls.append(1)
+        raise ConnectionError("model server is offline")
+
+    app = create_app(llm_factory=offline)
+    c = TestClient(app, base_url="http://localhost:8765")
+    # Conversations still need the model: saved memories are imported, then the job reports the model error.
+    c.post("/api/jobs/extract", headers=H, json={"path": "claude-2026"})
+    wait(app)
+    job = c.get("/api/jobs/current").json()["job"]
+    assert job["status"] == "error" and "offline" in job["error"]
+    assert c.get("/api/candidates/stats").json()["counts"]["pending"] > 0
+
+    # Once every conversation is done, a re-run never contacts the model.
+    online = create_app(llm_factory=lambda s: FakeLLM())
+    oc = TestClient(online, base_url="http://localhost:8765")
+    oc.post("/api/jobs/extract", headers=H, json={"path": "claude-2026"})
+    wait(online)
+    calls.clear()
+    c.post("/api/jobs/extract", headers=H, json={"path": "claude-2026"})
+    wait(app)
+    assert c.get("/api/jobs/current").json()["job"]["status"] == "done" and calls == []
