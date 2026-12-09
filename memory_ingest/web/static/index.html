@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>memory-ingest</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232f5d50'/%3E%3Cpath d='M9 22V10l7 7 7-7v12' stroke='%23fff' stroke-width='3' fill='none' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo" aria-hidden="true">m</span> memory-ingest <span id="version" class="muted"></span></div>
+  <nav role="tablist" aria-label="Sections">
+    <button role="tab" data-tab="run" aria-selected="true">Run</button>
+    <button role="tab" data-tab="review">Review <span class="badge" id="pending-badge" hidden></span></button>
+    <button role="tab" data-tab="load">Load</button>
+    <button role="tab" data-tab="settings">Settings</button>
+    <button role="tab" data-tab="history">History</button>
+  </nav>
+  <div id="job-pill" class="job-pill" hidden></div>
+</header>
+
+<main>
+  <!-- ============================================================ RUN -->
+  <section id="tab-run" role="tabpanel">
+    <h1>Extract memories from an export</h1>
+    <p class="lead">Pick an export from the import folder. Try a sample first and read the results in
+      Review before processing everything. Finished conversations are never processed twice.</p>
+
+    <div class="card">
+      <div class="row">
+        <label class="grow">Export
+          <select id="source-path"></select>
+        </label>
+        <label>Format
+          <select id="source-type"><option value="auto">Detect automatically</option></select>
+        </label>
+        <button class="secondary" id="source-refresh" title="Rescan the import folder">Rescan</button>
+      </div>
+      <p class="muted small">Import folder: <code id="import-dir"></code></p>
+      <div id="source-preview" class="preview" aria-live="polite"></div>
+    </div>
+
+    <div class="card">
+      <h2>Run</h2>
+      <div class="row wrap">
+        <label class="check"><input type="checkbox" id="opt-notes" checked> Import the assistant's saved memories (no model needed)</label>
+        <label class="check"><input type="checkbox" id="opt-convs" checked> Extract from conversations with the model</label>
+        <label class="check"><input type="checkbox" id="opt-approve"> Skip review: approve new candidates automatically</label>
+      </div>
+      <div class="row">
+        <label>Sample size <input type="number" id="opt-limit" value="10" min="1" max="500"></label>
+        <button id="run-sample">Run sample</button>
+        <button id="run-full" class="secondary">Process everything</button>
+      </div>
+    </div>
+
+    <div class="card" id="job-card" hidden>
+      <div class="row between">
+        <h2 id="job-title">Job</h2>
+        <button id="job-stop" class="danger" hidden>Stop</button>
+      </div>
+      <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="job-bar"></div></div>
+      <p id="job-status" class="muted small"></p>
+      <ol id="job-log" class="log" aria-live="polite"></ol>
+    </div>
+  </section>
+
+  <!-- ============================================================ REVIEW -->
+  <section id="tab-review" role="tabpanel" hidden>
+    <h1>Review</h1>
+    <p class="lead">Nothing reaches your memory store until it is approved and loaded. Click a memory to edit it.</p>
+    <div class="counts" id="counts"></div>
+    <div class="card filters">
+      <div class="row wrap">
+        <label>Status
+          <select id="f-status"><option value="">All</option></select>
+        </label>
+        <label>Tag
+          <select id="f-tag"><option value="">All</option></select>
+        </label>
+        <label class="grow">Search
+          <input type="search" id="f-q" placeholder="Words in the memory or its conversation title">
+        </label>
+      </div>
+      <div class="row wrap between">
+        <div class="row">
+          <span class="muted small" id="sel-count">0 selected</span>
+          <button class="small" data-bulk="approved" data-scope="selected">Approve selected</button>
+          <button class="small secondary" data-bulk="rejected" data-scope="selected">Reject selected</button>
+          <button class="small secondary" data-bulk="pending" data-scope="selected">Back to pending</button>
+        </div>
+        <div class="row">
+          <button class="small" data-bulk="approved" data-scope="filter" id="approve-filter">Approve all matching</button>
+          <button class="small secondary" data-bulk="rejected" data-scope="filter">Reject all matching</button>
+        </div>
+      </div>
+    </div>
+    <table class="queue">
+      <thead><tr>
+        <th class="c-check"><input type="checkbox" id="sel-all" aria-label="Select all on this page"></th>
+        <th>Memory</th><th class="c-type">Type</th><th class="c-status">Status</th><th class="c-actions"><span class="sr">Actions</span></th>
+      </tr></thead>
+      <tbody id="queue"></tbody>
+    </table>
+    <div class="row between pager">
+      <span class="muted small" id="page-info"></span>
+      <div class="row"><button class="small secondary" id="prev">Previous</button><button class="small secondary" id="next">Next</button></div>
+    </div>
+  </section>
+
+  <!-- ============================================================ LOAD -->
+  <section id="tab-load" role="tabpanel" hidden>
+    <h1>Load into the memory store</h1>
+    <p class="lead">Writes every <strong>approved</strong> memory. Each one is first checked against the store and
+      skipped if a near-identical memory is already there.</p>
+    <div class="card">
+      <p id="load-summary"></p>
+      <label>Extra tag for this batch (optional) <input type="text" id="load-tag" placeholder="e.g. import-2026-12"></label>
+      <div class="row">
+        <button class="secondary" id="load-dry">Dry run</button>
+        <button id="load-go">Load approved memories</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================ SETTINGS -->
+  <section id="tab-settings" role="tabpanel" hidden>
+    <h1>Settings</h1>
+    <p class="lead">Saved in this tool's database. Settings set by environment variables are shown locked.
+      API keys are never displayed after saving.</p>
+    <form id="settings-form" autocomplete="off">
+      <div class="card">
+        <div class="row between"><h2>Extraction model</h2><button type="button" class="small secondary" data-check="llm">Test connection</button></div>
+        <p class="muted small">Any OpenAI-compatible server: Ollama, LM Studio, vLLM, llama.cpp, OpenAI, OpenRouter. Use the URL ending in <code>/v1</code>.</p>
+        <div class="grid">
+          <label>Base URL <input name="llm.base_url" placeholder="http://localhost:11434/v1"></label>
+          <label>Model <input name="llm.model" list="models" placeholder="Leave empty for the server's first model"><datalist id="models"></datalist></label>
+          <label>API key <input name="llm.api_key" type="password" placeholder="Not set"></label>
+          <label>Temperature <input name="llm.temperature" type="number" step="0.1" min="0" max="2"></label>
+          <label>Max output tokens <input name="llm.max_tokens" type="number" min="256"></label>
+          <label>Timeout (seconds) <input name="llm.timeout" type="number" min="10"></label>
+        </div>
+        <p class="check-result" data-result="llm" aria-live="polite"></p>
+      </div>
+
+      <div class="card">
+        <div class="row between"><h2>Memory store</h2><button type="button" class="small secondary" data-check="destination">Test connection</button></div>
+        <div class="grid">
+          <label>Type <select name="destination.type"></select></label>
+          <label>URL <input name="destination.url" placeholder="http://localhost:8000"></label>
+          <label>API key <input name="destination.api_key" type="password" placeholder="Not set"></label>
+          <label>Duplicate threshold <input name="destination.dedupe_threshold" type="number" step="0.01" min="0" max="1">
+            <span class="hint">Skip a memory if the store holds one at least this similar. 0 turns the check off.</span></label>
+        </div>
+        <p class="check-result" data-result="destination" aria-live="polite"></p>
+      </div>
+
+      <div class="card">
+        <h2>Extraction</h2>
+        <div class="grid">
+          <label>Whose memories <input name="extraction.subject" placeholder="Your first name">
+            <span class="hint">Used in the prompt so memories name you rather than "the user".</span></label>
+          <label>Most memories per model call <input name="extraction.max_memories" type="number" min="1" max="50"></label>
+          <label>Chunk size (characters) <input name="extraction.chunk_chars" type="number" min="2000"></label>
+          <label>Chunk overlap (characters) <input name="extraction.overlap_chars" type="number" min="0"></label>
+          <label class="check"><input name="extraction.date_prefix" type="checkbox"> Start conversation memories with their date</label>
+        </div>
+        <label>Prompt
+          <textarea name="extraction.prompt" rows="12" spellcheck="false" placeholder="Leave empty to use the built-in prompt"></textarea>
+          <span class="hint">May use {subject} and {max_memories}. Write any other brace double: {{ }}.
+            <button type="button" class="link" id="prompt-default">Start from the built-in prompt</button></span>
+        </label>
+      </div>
+      <div class="row sticky-actions"><button type="submit">Save settings</button><span id="settings-saved" class="muted small" aria-live="polite"></span></div>
+    </form>
+  </section>
+
+  <!-- ============================================================ HISTORY -->
+  <section id="tab-history" role="tabpanel" hidden>
+    <h1>History</h1>
+    <div class="card"><h2>Runs</h2><table class="plain"><thead><tr><th>Started</th><th>Source</th><th>Model</th><th>Result</th></tr></thead><tbody id="runs"></tbody></table></div>
+    <div class="card"><h2>Conversations that failed</h2><p class="muted small">These are retried automatically on the next run.</p><ul id="errors" class="plain-list"></ul></div>
+  </section>
+</main>
+
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

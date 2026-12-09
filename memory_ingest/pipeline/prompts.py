@@ -25,6 +25,18 @@ Reply with JSON only, no prose:
 """
 
 
-def build_prompt(subject: str = "", max_memories: int = 12, prompt_file: str | None = None) -> str:
-    template = Path(prompt_file).read_text(encoding="utf-8") if prompt_file else DEFAULT_PROMPT
-    return template.format(subject=subject.strip() or "the user", max_memories=max_memories)
+def build_prompt(subject: str = "", max_memories: int = 12, prompt_file: str | None = None,
+                 prompt: str | None = None) -> str:
+    """`prompt` (text, e.g. edited in the web UI) wins over `prompt_file`, which wins over
+    the default."""
+    if prompt and prompt.strip():
+        template = prompt
+    elif prompt_file:
+        template = Path(prompt_file).read_text(encoding="utf-8")
+    else:
+        template = DEFAULT_PROMPT
+    try:
+        return template.format(subject=subject.strip() or "the user", max_memories=max_memories)
+    except (KeyError, IndexError, ValueError) as e:
+        raise ValueError(f"the extraction prompt has a bad placeholder ({e}); use {{subject}} and "
+                         "{max_memories}, and double any other braces: {{ }}") from None

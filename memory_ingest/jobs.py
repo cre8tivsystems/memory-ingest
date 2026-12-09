@@ -44,6 +44,8 @@ def run_extract(settings: Settings, source: Source, store: Store, *, limit: int 
                 progress: Progress = _noop, should_stop: Callable[[], bool] = _never) -> ExtractStats:
     stats = ExtractStats()
     status = "approved" if auto_approve else "pending"
+    x = settings.extraction
+    system = build_prompt(x.subject, x.max_memories, x.prompt_file or None, x.prompt or None)  # fail fast
     todo = []
     if include_conversations:
         convs = sorted(source.conversations(), key=lambda c: c.created_at)
@@ -67,8 +69,6 @@ def run_extract(settings: Settings, source: Source, store: Store, *, limit: int 
             stats.candidates_added += n
         progress({"event": "notes", "added": stats.notes})
 
-    x = settings.extraction
-    system = build_prompt(x.subject, x.max_memories, x.prompt_file or None)
     progress({"event": "start", "todo": len(todo), "total": stats.conversations_total,
               "model": llm.model if llm else None})
     for i, conv in enumerate(todo, 1):

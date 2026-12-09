@@ -1,0 +1,43 @@
+# Example: memory-ingest next to mcp-memory-service.
+# Copy to docker-compose.yml, put your exports in ./exports, then: docker compose up -d
+# Open http://localhost:8765 and fill in Settings (or set the variables below).
+services:
+  memory-ingest:
+    image: ghcr.io/cre8tivsystems/memory-ingest:latest
+    container_name: memory-ingest
+    restart: unless-stopped
+    ports:
+      - 127.0.0.1:8765:8765          # this machine only
+    volumes:
+      - memory-ingest-data:/data      # settings, review queue, progress
+      - ./exports:/imports:ro         # unzipped exports; read-only
+      # - ~/.claude/projects:/imports/claude-code:ro   # Claude Code sessions
+    environment:
+      # Anything set here is shown read-only in the UI. Leave out what you'd rather set there.
+      MEMORY_URL: http://mcp-memory:8000
+      # MEMORY_API_KEY: ${MCP_MEMORY_API_KEY}
+      # LLM_BASE_URL: http://host.docker.internal:11434/v1   # Ollama on the host
+      # LLM_API_KEY: ${LLM_API_KEY}
+      # MEMORY_INGEST_SUBJECT: Alex
+      # MEMORY_INGEST_UI_TOKEN: ${MEMORY_INGEST_UI_TOKEN}     # required if you publish beyond localhost
+    extra_hosts:
+      - host.docker.internal:host-gateway
+
+  mcp-memory:
+    image: doobidoo/mcp-memory-service:latest
+    container_name: mcp-memory
+    restart: unless-stopped
+    ports:
+      - 127.0.0.1:8000:8000
+    environment:
+      MCP_MODE: http
+      MCP_HTTP_HOST: 0.0.0.0
+      MCP_HTTP_PORT: 8000
+      MCP_API_KEY: ${MCP_MEMORY_API_KEY:-}
+      MCP_MEMORY_STORAGE_BACKEND: sqlite_vec
+    volumes:
+      - mcp-memory-data:/app/data
+
+volumes:
+  memory-ingest-data:
+  mcp-memory-data:

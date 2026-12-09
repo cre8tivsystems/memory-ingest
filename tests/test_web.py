@@ -1,0 +1,193 @@
+import base64
+import shutil
+
+import pytest
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient  # noqa: E402
+
+from memory_ingest.destinations import open_destination  # noqa: E402
+from memory_ingest.web.app import create_app  # noqa: E402
+
+from .conftest import FIXTURES, FakeLLM  # noqa: E402
+
+H = {"X-Requested-With": "memory-ingest"}
+NAS = [{"content": "Alex bought a QNAP TS-464 for home backups.", "type": "decision", "tags": ["home-lab"]}]
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    imports = tmp_path / "imports"
+    shutil.copytree(FIXTURES / "claude_export", imports / "claude-2026")
+    shutil.copytree(FIXTURES / "chatgpt", imports / "chatgpt")
+    (imports / "notes.txt").write_text("not an export")
+    for var in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "MEMORY_URL", "MEMORY_API_KEY", "MCP_MEMORY_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("MEMORY_INGEST_DB", str(tmp_path / "web.db"))
+    monkeypatch.setenv("MEMORY_INGEST_IMPORT_DIR", str(imports))
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+def make_client(llm=None, dest_url=None, **kw):
+    app = create_app(llm_factory=lambda s: llm or FakeLLM({"Choosing a NAS": NAS}),
+                     destination_factory=(lambda s: open_destination("mcp-memory-service", dest_url, s.destination.api_key))
+                     if dest_url else None, **kw)
+    return TestClient(app), app
+
+
+def wait(app):
+    app.state.runner.wait(20)
+
+
+def test_page_and_meta(env):
+    c, _ = make_client()
+    assert c.get("/").status_code == 200 and "memory-ingest" in c.get("/").text
+    assert c.get("/static/app.js").status_code == 200
+    m = c.get("/api/meta").json()
+    assert "claude-export" in m["sources"] and "pending" in m["statuses"] and "{subject}" in m["default_prompt"]
+
+
+def test_writes_need_the_csrf_header(env):
+    c, _ = make_client()
+    assert c.put("/api/settings", json={"extraction.subject": "Alex"}).status_code == 403
+    assert c.put("/api/settings", json={"extraction.subject": "Alex"}, headers=H).status_code == 200
+
+
+def test_token_protects_everything_but_health(env):
+    c, _ = make_client(ui_token="s3cret")
+    assert c.get("/api/health").status_code == 200
+    assert c.get("/").status_code == 401
+    assert c.get("/api/meta").status_code == 401
+    good = {"Authorization": "Basic " + base64.b64encode(b"me:s3cret").decode()}
+    bad = {"Authorization": "Basic " + base64.b64encode(b"me:nope").decode()}
+    assert c.get("/api/meta", headers=bad).status_code == 401
+    assert c.get("/api/meta", headers=good).status_code == 200
+
+
+def test_settings_secrets_are_write_only_and_env_wins(env, monkeypatch):
+    c, _ = make_client()
+    r = c.put("/api/settings", headers=H, json={"llm.base_url": "http://m/v1", "llm.api_key": "k-123",
+                                               "extraction.max_memories": "7", "extraction.date_prefix": False})
+    s = r.json()["settings"]
+    assert s["llm.base_url"]["value"] == "http://m/v1"
+    assert s["llm.api_key"] == {"value": "", "locked": False, "is_set": True}
+    assert s["extraction.max_memories"]["value"] == 7 and s["extraction.date_prefix"]["value"] is False
+    assert "k-123" not in c.get("/api/settings").text
+
+    assert c.put("/api/settings", headers=H, json={"nope": 1}).status_code == 400
+    assert c.put("/api/settings", headers=H, json={"llm.max_tokens": "lots"}).status_code == 400
+
+    monkeypatch.setenv("LLM_MODEL", "from-env")
+    s = c.get("/api/settings").json()["settings"]
+    assert s["llm.model"] == {"value": "from-env", "locked": True}
+    assert c.put("/api/settings", headers=H, json={"llm.model": "x"}).status_code == 400
+
+
+def test_sources_are_confined_to_the_import_folder(env):
+    c, _ = make_client()
+    entries = {e["path"]: e["type"] for e in c.get("/api/sources").json()["entries"]}
+    assert entries["claude-2026"] == "claude-export" and entries["chatgpt"] == "chatgpt-export"
+    assert "notes.txt" not in entries
+    assert entries["."] is None  # a folder holding exports is not itself an export
+    p = c.get("/api/sources/preview", params={"path": "claude-2026"}).json()
+    assert p["conversations"] == 2 and p["notes"] > 0 and p["already_processed"] == 0
+    assert c.get("/api/sources/preview", params={"path": "../"}).status_code == 400
+    assert c.get("/api/sources/preview", params={"path": "missing"}).status_code == 404
+    assert c.post("/api/jobs/extract", headers=H, json={"path": "../.."}).status_code == 400
+
+
+def test_extract_review_and_load_end_to_end(env, memory_server):
+    url, server = memory_server
+    c, app = make_client(dest_url=url)
+    c.put("/api/settings", headers=H, json={"destination.api_key": "test-key", "extraction.subject": "Alex"})
+
+    job = c.post("/api/jobs/extract", headers=H, json={"path": "claude-2026", "limit": 5}).json()["job"]
+    assert job["kind"] == "extract" and job["status"] == "running"
+    wait(app)
+    cur = c.get("/api/jobs/current").json()
+    assert cur["busy"] is False and cur["job"]["status"] == "done"
+    assert any("candidates" in line["text"] for line in cur["job"]["log"])
+
+    stats = c.get("/api/candidates/stats").json()
+    assert stats["counts"]["pending"] > 1
+    assert any(t == "claude-memory" for t, _ in stats["tags"])
+
+    found = c.get("/api/candidates", params={"q": "QNAP TS-464"}).json()
+    assert found["total"] == 1
+    cid = found["items"][0]["id"]
+    assert found["items"][0]["tags"] and found["items"][0]["title"] == "Choosing a NAS"
+
+    r = c.patch(f"/api/candidates/{cid}", headers=H, json={"content": "Alex runs a QNAP TS-464 for backups.",
+                                                             "tags": ["home-lab"], "status": "approved"})
+    assert r.json()["status"] == "approved" and r.json()["content"].startswith("Alex runs")
+    assert c.patch(f"/api/candidates/{cid}", headers=H, json={"memory_type": "bogus"}).status_code == 400
+    assert c.patch(f"/api/candidates/{cid}", headers=H, json={"status": "loaded"}).status_code == 400
+
+    n = c.post("/api/candidates/bulk", headers=H, json={"status": "approved", "filter": {"tag": "home-lab", "status": "pending"}}).json()
+    assert n["updated"] >= 1
+    assert c.post("/api/candidates/bulk", headers=H, json={"status": "approved"}).status_code == 400
+
+    c.post("/api/jobs/load", headers=H, json={"dry_run": True})
+    wait(app)
+    assert server.store == []
+    approved = c.get("/api/candidates/stats").json()["counts"]["approved"]
+
+    c.post("/api/jobs/load", headers=H, json={"tags": ["batch-1"]})
+    wait(app)
+    assert len(server.store) == approved
+    assert all("batch-1" in m["tags"] for m in server.store)
+    counts = c.get("/api/candidates/stats").json()["counts"]
+    assert counts["loaded"] == approved and counts["approved"] == 0
+    assert c.patch(f"/api/candidates/{cid}", headers=H, json={"status": "pending"}).status_code == 409
+
+    runs = c.get("/api/runs").json()["items"]
+    assert runs and runs[0]["stats"]["conversations_done"] == 2  # limit 5 covers both conversations
+
+
+def test_one_job_at_a_time_and_stop(env):
+    import threading
+
+    gate = threading.Event()
+
+    class SlowLLM(FakeLLM):
+        def chat(self, system, user):
+            gate.wait(5)
+            return super().chat(system, user)
+
+    c, app = make_client(llm=SlowLLM())
+    assert c.post("/api/jobs/extract", headers=H, json={"path": "claude-2026"}).status_code == 200
+    assert c.post("/api/jobs/extract", headers=H, json={"path": "claude-2026"}).status_code == 409
+    assert c.post("/api/jobs/stop", headers=H).json() == {"stopping": True}
+    gate.set()
+    wait(app)
+    assert c.get("/api/jobs/current").json()["job"]["status"] == "stopped"
+
+
+def test_failures_are_reported_not_hidden(env):
+    c, app = make_client(llm=FakeLLM(fail_on="Choosing a NAS"))
+    c.post("/api/jobs/extract", headers=H, json={"path": "claude-2026", "include_notes": False})
+    wait(app)
+    job = c.get("/api/jobs/current").json()["job"]
+    assert job["status"] == "done" and any(line["level"] == "error" for line in job["log"])
+    assert c.get("/api/errors").json()["items"][0]["title"] == "Choosing a NAS"
+
+
+def test_bad_prompt_fails_the_job_with_a_clear_message(env):
+    c, app = make_client()
+    c.put("/api/settings", headers=H, json={"extraction.prompt": "Bad {placeholder}"})
+    c.post("/api/jobs/extract", headers=H, json={"path": "claude-2026"})
+    wait(app)
+    job = c.get("/api/jobs/current").json()["job"]
+    assert job["status"] == "error" and "placeholder" in job["error"]
+
+
+def test_connection_checks(env, memory_server):
+    url, _ = memory_server
+    c, _ = make_client(dest_url=url)
+    c.put("/api/settings", headers=H, json={"destination.api_key": "wrong"})
+    r = c.post("/api/check/destination", headers=H).json()
+    assert r["ok"] is False and "API key" in r["message"]
+    c.put("/api/settings", headers=H, json={"destination.api_key": "test-key"})
+    assert c.post("/api/check/destination", headers=H).json()["ok"] is True
+    assert c.post("/api/check/llm", headers=H).json()["ok"] is True

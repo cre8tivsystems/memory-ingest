@@ -52,6 +52,10 @@ CREATE TABLE IF NOT EXISTS candidates (
     note TEXT                        -- why it was skipped or failed
 );
 CREATE INDEX IF NOT EXISTS candidates_status ON candidates(status);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,            -- "section.name", e.g. "llm.base_url"
+    value TEXT NOT NULL              -- JSON
+);
 """
 
 
@@ -63,8 +67,9 @@ class Store:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.path)
+        self.db = sqlite3.connect(self.path, timeout=30)
         self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")  # the web app reads while a job writes
         self.db.executescript(SCHEMA)
 
     def close(self) -> None:
@@ -114,9 +119,8 @@ class Store:
         self.db.commit()
         return added
 
-    def candidates(self, status: str | None = None, tag: str | None = None, origin: str | None = None,
-                   limit: int | None = None) -> list[sqlite3.Row]:
-        sql, args = "SELECT * FROM candidates WHERE 1=1", []
+    def _where(self, status, tag, origin, q) -> tuple[str, list]:
+        sql, args = " WHERE 1=1", []
         if status:
             sql += " AND status=?"
             args.append(status)
@@ -126,10 +130,32 @@ class Store:
         if origin:
             sql += " AND origin LIKE ?"
             args.append(f"{origin}%")
-        sql += " ORDER BY date, id"
+        if q:
+            sql += " AND (content LIKE ? OR title LIKE ?)"
+            args += [f"%{q}%", f"%{q}%"]
+        return sql, args
+
+    def candidates(self, status: str | None = None, tag: str | None = None, origin: str | None = None,
+                   limit: int | None = None, q: str | None = None, offset: int = 0) -> list[sqlite3.Row]:
+        where, args = self._where(status, tag, origin, q)
+        sql = "SELECT * FROM candidates" + where + " ORDER BY date, id"
         if limit:
-            sql += f" LIMIT {int(limit)}"
+            sql += f" LIMIT {int(limit)} OFFSET {int(offset)}"
         return self.db.execute(sql, args).fetchall()
+
+    def count_candidates(self, status=None, tag=None, origin=None, q=None) -> int:
+        where, args = self._where(status, tag, origin, q)
+        return self.db.execute("SELECT COUNT(*) FROM candidates" + where, args).fetchone()[0]
+
+    def tag_counts(self, status: str | None = None, limit: int = 50) -> list[tuple[str, int]]:
+        where, args = self._where(status, None, None, None)
+        rows = self.db.execute(
+            "SELECT j.value tag, COUNT(*) n FROM candidates, json_each(candidates.tags) j" + where
+            + " GROUP BY j.value ORDER BY n DESC, tag LIMIT ?", args + [limit]).fetchall()
+        return [(r["tag"], r["n"]) for r in rows]
+
+    def get(self, cid: int) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone()
 
     def set_status(self, ids: list[int], status: str, note: str = "", destination_id: str = "") -> int:
         if status not in STATUSES:
@@ -157,6 +183,23 @@ class Store:
             "UPDATE candidates SET content=?, hash=?, tags=?, memory_type=?, updated_at=? WHERE id=?",
             (content, content_hash(content), json.dumps(tags if tags is not None else json.loads(row["tags"])),
              memory_type or row["memory_type"], now(), cid))
+        self.db.commit()
+
+    def runs(self, limit: int = 20) -> list[sqlite3.Row]:
+        return self.db.execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+    # ------------------------------------------------------------------ settings saved from the web UI
+
+    def saved_settings(self) -> dict[str, object]:
+        return {r["key"]: json.loads(r["value"]) for r in self.db.execute("SELECT * FROM settings")}
+
+    def save_settings(self, values: dict[str, object]) -> None:
+        for k, v in values.items():
+            if v is None:
+                self.db.execute("DELETE FROM settings WHERE key=?", (k,))
+            else:
+                self.db.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
+                                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, json.dumps(v)))
         self.db.commit()
 
     def counts(self) -> dict[str, int]:
