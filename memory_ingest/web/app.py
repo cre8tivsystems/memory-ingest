@@ -529,14 +529,18 @@ def create_app(config_path: str | None = None, *,
     @app.post("/api/devices")
     def add_device(body: dict = Body(...)):
         """Create an upload token for a computer. The token is returned only this once."""
+        name = body.get("name") if isinstance(body, dict) else None
+        if not isinstance(name, str):
+            raise HTTPException(400, "give the device a name")
+        name = name.strip()
         st = store()
         try:
-            token = st.create_device(str(body.get("name") or ""))
+            token = st.create_device(name)
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
         finally:
             st.close()
-        return {"name": body["name"].strip(), "token": token}
+        return {"name": name, "token": token}
 
     @app.delete("/api/devices/{device_id}")
     def revoke_device(device_id: int):
@@ -563,11 +567,12 @@ def create_app(config_path: str | None = None, *,
                                 headers={"WWW-Authenticate": "Bearer"})
         if int(request.headers.get("content-length") or 0) > MAX_UPLOAD_BYTES:
             return JSONResponse({"detail": "upload too large; send fewer conversations at once"}, status_code=413)
-        raw = b""
+        buf = bytearray()  # grows in place; `bytes +=` would copy the whole body for every chunk
         async for chunk in request.stream():
-            raw += chunk
-            if len(raw) > MAX_UPLOAD_BYTES:
+            buf += chunk
+            if len(buf) > MAX_UPLOAD_BYTES:
                 return JSONResponse({"detail": "upload too large"}, status_code=413)
+        raw = bytes(buf)
         try:
             if request.headers.get("content-encoding", "").lower() == "gzip":
                 raw = _gunzip(raw, MAX_UPLOAD_EXPANDED)

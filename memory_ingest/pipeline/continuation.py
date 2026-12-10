@@ -8,29 +8,13 @@ message dated no later than that version counts as done.
 """
 from __future__ import annotations
 
-import hashlib
 from dataclasses import replace
-from datetime import UTC, datetime
 
-from ..models import Conversation
+from ..models import Conversation, message_hashes, parse_time
+
+__all__ = ["CONTEXT_MESSAGES", "message_hashes", "messages_already_done", "new_part", "parse_time"]
 
 CONTEXT_MESSAGES = 2  # earlier messages shown to the model so the new part makes sense
-
-
-def parse_time(value: str) -> datetime | None:
-    """An ISO 8601 time, always timezone-aware (a time without a zone is taken as UTC), so any
-    two can be compared."""
-    if not value:
-        return None
-    try:
-        t = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return t if t.tzinfo else t.replace(tzinfo=UTC)
-
-
-def message_hashes(messages) -> list[str]:
-    return [hashlib.sha256(f"{m.role}\0{m.text}".encode()).hexdigest()[:16] for m in messages]
 
 
 def messages_already_done(conv: Conversation, hashes: list[str] | None, last_version: str | None) -> int:

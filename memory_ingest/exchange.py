@@ -8,8 +8,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .models import Conversation, Message
-from .pipeline.continuation import parse_time
+from .models import Conversation, Message, parse_time
 
 FORMAT = "memory-ingest/conversation-v1"
 MAX_MESSAGES = 20_000

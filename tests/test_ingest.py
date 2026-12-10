@@ -80,7 +80,9 @@ def test_devices_tokens_are_shown_once_and_can_be_revoked(env):
     listed = c.get("/api/devices").json()["items"]
     assert [d["name"] for d in listed] == ["laptop"] and token not in json.dumps(listed)
     assert c.post("/api/devices", headers=H, json={"name": "laptop"}).status_code == 400  # duplicate
-    assert c.post("/api/devices", headers=H, json={"name": " "}).status_code == 400
+    for bad in ({"name": " "}, {}, {"name": 42}, {"name": None}):
+        assert c.post("/api/devices", headers=H, json=bad).status_code == 400, bad
+    assert c.post("/api/devices", headers=H, json=["laptop"]).status_code == 422  # not an object
     assert upload(c, token, [session()]).status_code == 200
     assert c.delete(f"/api/devices/{listed[0]['id']}", headers=H).status_code == 200
     assert upload(c, token, [session()]).status_code == 401
