@@ -37,6 +37,7 @@ from ..config import (
     env_locked,
     get_value,
     load_settings,
+    set_value,
     settings_problem,
 )
 from ..destinations import DESTINATIONS, Destination, open_destination
@@ -204,9 +205,26 @@ def create_app(config_path: str | None = None, *,
             st.close()
         return get_settings()
 
-    @app.post("/api/check/llm")
-    def check_llm():
+    def unsaved(section: str, body: dict | None) -> Settings:
+        """The saved settings with the values currently on screen laid over them, so Test
+        connection checks what the user typed. Nothing is saved. Locked (environment) values
+        and empty API key fields keep their current value."""
         s = settings()
+        locked = env_locked()
+        for k, v in (body or {}).items():
+            if not k.startswith(section + ".") or k not in EDITABLE or k in locked:
+                continue
+            if v is None or (k in SECRETS and v == ""):
+                continue
+            try:
+                set_value(s, k, v)
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"{k}: invalid value {v!r}") from None
+        return s
+
+    @app.post("/api/check/llm")
+    def check_llm(body: dict = Body(default={})):
+        s = unsaved("llm", body)
         try:
             llm = llm_factory(s)
             models = llm.models() if hasattr(llm, "models") else [llm.model]
@@ -215,9 +233,10 @@ def create_app(config_path: str | None = None, *,
         return {"ok": True, "message": f"Connected. Using {llm.model}.", "models": models}
 
     @app.post("/api/check/destination")
-    def check_destination():
+    def check_destination(body: dict = Body(default={})):
+        s = unsaved("destination", body)
         try:
-            return {"ok": True, "message": destination_factory(settings()).check()}
+            return {"ok": True, "message": destination_factory(s).check()}
         except Exception as e:
             return {"ok": False, "message": str(e)}
 

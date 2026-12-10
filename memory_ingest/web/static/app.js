@@ -389,7 +389,10 @@ $("#load-go").addEventListener("click", () => {
 
 // ------------------------------------------------------------------ settings tab
 
+$("#settings-form").addEventListener("input", () => { state.settingsDirty = true; });
+
 async function loadSettings() {
+  state.settingsDirty = false;
   try {
     const data = await api("/api/settings");
     const form = $("#settings-form");
@@ -422,6 +425,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
   try {
     await api("/api/settings", { method: "PUT", body });
     $("#settings-saved").textContent = `Saved at ${new Date().toLocaleTimeString()}`;
+    state.settingsDirty = false;
     loadSettings();
   } catch (err) { toast(err.message, true); }
 });
@@ -430,11 +434,20 @@ for (const b of $$("[data-check]")) {
   b.addEventListener("click", async () => {
     const out = $(`[data-result=${b.dataset.check}]`);
     out.className = "check-result";
-    out.textContent = "Testing… (save first if you changed anything)";
+    out.textContent = "Testing…";
+    // Test what is on screen, saved or not. Empty API key fields mean "the saved key".
+    const section = b.dataset.check === "llm" ? "llm." : "destination.";
+    const body = {};
+    for (const input of $("#settings-form").elements) {
+      if (!input.name?.startsWith(section) || input.disabled) continue;
+      if (input.type === "number") { if (input.value !== "") body[input.name] = Number(input.value); }
+      else if (input.type === "password") { if (input.value) body[input.name] = input.value; }
+      else if (input.type !== "checkbox") body[input.name] = input.value;
+    }
     try {
-      const r = await api(`/api/check/${b.dataset.check}`, { method: "POST" });
+      const r = await api(`/api/check/${b.dataset.check}`, { method: "POST", body });
       out.className = `check-result ${r.ok ? "ok" : "bad"}`;
-      out.textContent = r.message;
+      out.textContent = r.message + (r.ok && state.settingsDirty ? " Not saved yet: click Save settings to keep these values." : "");
       if (r.models) $("#models").replaceChildren(...r.models.map((m) => el("option", { value: m })));
     } catch (e) {
       out.className = "check-result bad";

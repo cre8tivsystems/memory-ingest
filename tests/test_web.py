@@ -556,3 +556,55 @@ def test_ratings_are_scoped_to_their_comparison(env):
     # ...and under its own it does.
     r = c.patch(f"/api/experiments/{one}/results/{rid}", headers=H, json={"index": 0, "rating": "keep"})
     assert r.status_code == 200 and r.json()["rating"] == "keep"
+
+
+def test_connection_checks_use_the_values_on_screen(env, memory_server):
+    """Test connection checks what is typed, without saving it."""
+    url, _ = memory_server
+    seen = []
+
+    def llm_factory(s):
+        seen.append((s.llm.base_url, s.llm.model, s.llm.api_key))
+        llm = FakeLLM()
+        llm.model = s.llm.model or "first"
+        return llm
+
+    app = create_app(
+        llm_factory=llm_factory,
+        destination_factory=lambda s: open_destination("mcp-memory-service", s.destination.url, s.destination.api_key),
+    )
+    c = TestClient(app, base_url="http://localhost:8765")
+    c.put(
+        "/api/settings",
+        headers=H,
+        json={
+            "llm.base_url": "http://saved/v1",
+            "llm.api_key": "saved-key",
+            "destination.url": url,
+            "destination.api_key": "wrong",
+        },
+    )
+
+    # Unsaved values are tested; an empty key field means "use the saved key".
+    r = c.post(
+        "/api/check/llm", headers=H, json={"llm.base_url": "http://typed/v1", "llm.model": "m2", "llm.api_key": ""}
+    ).json()
+    assert r["ok"] and seen[-1] == ("http://typed/v1", "m2", "saved-key")
+    assert c.post("/api/check/destination", headers=H, json={"destination.api_key": "test-key"}).json()["ok"]
+    # Nothing was saved by testing.
+    s = c.get("/api/settings").json()["settings"]
+    assert s["llm.base_url"]["value"] == "http://saved/v1" and s["llm.model"]["value"] == ""
+    assert c.post("/api/check/destination", headers=H).json()["ok"] is False  # saved key is still wrong
+    # Other sections and bad values are not accepted through the check.
+    c.post("/api/check/llm", headers=H, json={"destination.url": "http://elsewhere"})
+    assert c.get("/api/settings").json()["settings"]["destination.url"]["value"] == url
+    assert c.post("/api/check/llm", headers=H, json={"llm.temperature": "hot"}).status_code == 400
+
+
+def test_connection_checks_respect_environment_locks(env, monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "http://from-env/v1")
+    seen = []
+    app = create_app(llm_factory=lambda s: (seen.append(s.llm.base_url), FakeLLM())[1])
+    c = TestClient(app, base_url="http://localhost:8765")
+    c.post("/api/check/llm", headers=H, json={"llm.base_url": "http://typed/v1"})
+    assert seen[-1] == "http://from-env/v1"
