@@ -220,6 +220,9 @@ def create_app(config_path: str | None = None, *,
                 set_value(s, k, v)
             except (TypeError, ValueError):
                 raise HTTPException(400, f"{k}: invalid value {v!r}") from None
+        problem = settings_problem(s)  # the same checks Save applies, before contacting anything
+        if problem:
+            raise HTTPException(400, problem)
         return s
 
     @app.post("/api/check/llm")

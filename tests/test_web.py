@@ -608,3 +608,12 @@ def test_connection_checks_respect_environment_locks(env, monkeypatch):
     c = TestClient(app, base_url="http://localhost:8765")
     c.post("/api/check/llm", headers=H, json={"llm.base_url": "http://typed/v1"})
     assert seen[-1] == "http://from-env/v1"
+
+
+def test_connection_checks_refuse_values_save_would_refuse(env):
+    called = []
+    app = create_app(llm_factory=lambda s: (called.append(1), FakeLLM())[1])
+    c = TestClient(app, base_url="http://localhost:8765")
+    r = c.post("/api/check/llm", headers=H, json={"llm.temperature": 5})
+    assert r.status_code == 400 and "Temperature" in r.json()["detail"]
+    assert called == []  # refused before contacting the model
