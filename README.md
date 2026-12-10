@@ -41,7 +41,7 @@ export folder ──► source adapter ──► LLM extraction ──► review
 | Claude.ai export | the unzipped export folder | Conversations, plus Claude's saved memory, which is imported directly with no LLM |
 | ChatGPT export | the unzipped folder or `conversations.json` | Follows the branch you ended on; edited-away branches are ignored |
 | Claude Code | `~/.claude/projects` or one project folder | Text you typed and Claude's replies; tool output and subagents are skipped |
-| Inbox | sessions your devices send (see below) | Listed first on the Run page when anything has arrived |
+| Inbox | sessions your devices send (see below) | Always first in the Run page's list; picked by default only when there is no export |
 
 The format is detected automatically. Adding a source is one small class: see
 [`memory_ingest/sources`](memory_ingest/sources).

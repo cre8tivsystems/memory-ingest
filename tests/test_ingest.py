@@ -59,7 +59,10 @@ def test_exchange_format_round_trip_and_validation():
     conv = from_wire(w, device="laptop")
     assert conv.source == "claude-code" and conv.id == "s1" and len(conv.messages) == 4
     assert conv.tags == ["device-laptop", "webapp"]
+    assert from_wire({**w, "updated_at": "2025-06-01T12:05:00"}).updated_at == "2025-06-01T12:05:00"
     for bad, reason in [
+        ({**w, "updated_at": "yesterday"}, "ISO 8601"),
+        ({**w, "messages": [{"role": "user", "text": "x", "created_at": "12/01/2025"}]}, "ISO 8601"),
         ({**w, "format": "x"}, "not a"),
         ({**w, "id": "../../etc"}, "not allowed"),
         ({**w, "messages": []}, "non-empty"),
@@ -89,15 +92,14 @@ def test_upload_stores_new_versions_only(env):
     token = new_device(c)
     r = upload(c, token, [session(), session("s2"), {"format": FORMAT, "id": "bad"}])
     assert r.json()["accepted"] == 2 and r.json()["rejected"][0]["id"] == "bad"
-    stored = list((env / "inbox").glob("*/*/*.json"))
-    assert sorted(p.relative_to(env / "inbox").as_posix() for p in stored) == [
-        "laptop/claude-code/s1.json",
-        "laptop/claude-code/s2.json",
-    ]
+    stored = sorted((env / "inbox").glob("*/*/*.json"))
+    assert len(stored) == 2 and all(p.parent.as_posix().endswith("laptop-1/claude-code") for p in stored)
+    s1 = next(p for p in stored if p.name.startswith("s1-"))
+    assert json.loads(s1.read_text())["device"] == "laptop"
     assert upload(c, token, [session()]).json() == {"device": "laptop", "accepted": 0, "unchanged": 1, "rejected": []}
     longer = session(n=6, updated="2025-06-01T12:09:00Z")
     assert upload(c, token, [longer], gz=True).json()["accepted"] == 1
-    assert len(json.loads((env / "inbox/laptop/claude-code/s1.json").read_text())["messages"]) == 6
+    assert len(json.loads(s1.read_text())["messages"]) == 6
     assert c.get("/api/devices").json()["items"][0]["uploads"] == 3
 
 
@@ -191,3 +193,46 @@ def test_schedule_with_an_empty_inbox_does_nothing(env):
     c.put("/api/settings", headers=H, json={"schedule.enabled": True, "schedule.time": "00:00"})
     assert app.state.schedule_tick() is None
     assert c.get("/api/schedule").json()["last_run"] is not None
+
+
+def test_uploads_arriving_out_of_order_keep_the_newest(env):
+    c, _ = client()
+    token = new_device(c)
+    edited = session(n=2, updated="2025-06-01T12:05:00.500Z")  # shorter, but newer: an edit
+    upload(c, token, [edited])
+    older = session(n=6, updated="2025-06-01T12:05:00Z")  # more messages, but older
+    assert upload(c, token, [older]).json()["unchanged"] == 1
+    (f,) = (env / "inbox").glob("*/*/*.json")
+    assert len(json.loads(f.read_text())["messages"]) == 2
+    newer = session(n=4, updated="2025-06-01T12:05:01Z")  # times are parsed, not compared as text
+    assert upload(c, token, [newer]).json()["accepted"] == 1
+    assert upload(c, token, [newer]).json()["unchanged"] == 1
+    same_time = session(n=3, updated="2025-06-01T12:05:01Z")  # same time, other content: the last one wins
+    assert upload(c, token, [same_time]).json()["accepted"] == 1
+
+
+def test_names_that_look_alike_do_not_share_files(env):
+    c, _ = client()
+    t1, t2 = new_device(c, "Work PC"), new_device(c, "work-pc")
+    upload(c, t1, [session("a:b"), session("a_b")])
+    upload(c, t2, [session("a:b")])
+    files = sorted(p.relative_to(env / "inbox").as_posix() for p in (env / "inbox").glob("*/*/*.json"))
+    assert len(files) == 3 and len({f.split("/")[0] for f in files}) == 2
+    assert {json.loads((env / "inbox" / f).read_text())["id"] for f in files} == {"a:b", "a_b"}
+
+
+def test_corrupt_gzip_is_a_bad_request(env):
+    c, _ = client()
+    token = new_device(c)
+    headers = {"Authorization": f"Bearer {token}", "Content-Encoding": "gzip"}
+    truncated = gzip.compress(b'{"conversations": []}')[:-12] + b"garbage-bytes"
+    for body in (truncated, b"\x1f\x8b\x08\x00not-deflate-data"):
+        r = c.post("/api/ingest/conversations", content=body, headers=headers)
+        assert r.status_code == 400 and "could not read" in r.json()["detail"]
+
+
+def test_the_inbox_is_listed_even_without_an_import_folder(env, monkeypatch):
+    monkeypatch.setenv("MEMORY_INGEST_IMPORT_DIR", str(env / "missing"))
+    c, _ = client()
+    r = c.get("/api/sources").json()
+    assert r["error"] and [e["path"] for e in r["entries"]] == ["@inbox"]

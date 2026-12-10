@@ -20,6 +20,7 @@ from .config import EDITABLE, SECRETS, Settings, get_value, set_value, settings_
 from .llm import LLMClient
 from .models import Candidate, Conversation
 from .pipeline import DEFAULT_PROMPT, build_prompt, extract_candidates, transcript
+from .pipeline.continuation import message_hashes
 from .sources import Source
 from .store import Store, now
 
@@ -359,12 +360,15 @@ def run_experiment(base: Settings, store: Store, exp_id: int, source: Source, *,
 def _save(store: Store, variant_id: int, conv: Conversation, cands: list[Candidate], error: str | None,
           seconds: float | None, prompt_tokens: int, completion_tokens: int) -> None:
     store.db.execute(
-        "INSERT INTO experiment_results (variant_id, conversation_id, conversation_key, title, date, chars, "
-        "memories, error, seconds, prompt_tokens, completion_tokens, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+        "INSERT INTO experiment_results (variant_id, conversation_id, conversation_key, conversation_ref, "
+        "message_hashes, title, date, chars, memories, error, seconds, prompt_tokens, completion_tokens, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(variant_id, conversation_id) DO UPDATE SET memories=excluded.memories, error=excluded.error, "
         "seconds=excluded.seconds, prompt_tokens=excluded.prompt_tokens, completion_tokens=excluded.completion_tokens, "
-        "conversation_key=excluded.conversation_key, created_at=excluded.created_at",
-        (variant_id, conv.id, conv.key, conv.title, conv.date, len(transcript(conv)),
+        "conversation_key=excluded.conversation_key, conversation_ref=excluded.conversation_ref, "
+        "message_hashes=excluded.message_hashes, created_at=excluded.created_at",
+        (variant_id, conv.id, conv.key, conv.ref, json.dumps(message_hashes(conv.messages)), conv.title, conv.date,
+         len(transcript(conv)),
          json.dumps([asdict(c) for c in cands]), error, seconds, prompt_tokens, completion_tokens, now()))
     store.db.commit()
 
@@ -407,6 +411,11 @@ def adopt(store: Store, exp_id: int, variant_id: int, *, settings: bool = True, 
                      for m in keep]
             n = store.add_candidates(cands, run_id, r["conversation_key"])
             store.mark(r["conversation_key"], run_id, r["title"], "done", n)
+            if r["conversation_ref"] and r["message_hashes"]:
+                old = store.done_hashes(r["conversation_ref"]) or []
+                new = json.loads(r["message_hashes"])
+                if len(new) >= len(old):  # don't step back to an older version of it
+                    store.set_done(r["conversation_ref"], new)
             out["candidates_added"] += n
             out["conversations_marked"] += 1
         store.finish_run(run_id, {"candidates_added": out["candidates_added"],

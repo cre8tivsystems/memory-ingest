@@ -1,5 +1,6 @@
 """Conversations sent by `memory-ingest push` from other computers, as stored by the server:
-<inbox>/<device>/<source>/<id>.json, one file per conversation in the exchange format."""
+<inbox>/<device folder>/<source>/<file>.json, one conversation per file in the exchange
+format, with the name of the device that sent it in "device"."""
 from __future__ import annotations
 
 import json
@@ -34,8 +35,9 @@ class Inbox(Source):
 
     def conversations(self) -> Iterator[Conversation]:
         for f in self.contained(_files(self.path)):
-            device = f.parent.parent.name
             try:
-                yield from_wire(json.loads(f.read_text(encoding="utf-8")), device=device)
+                d = json.loads(f.read_text(encoding="utf-8"))
+                device = d.get("device") if isinstance(d, dict) and isinstance(d.get("device"), str) else ""
+                yield from_wire(d, device=device or f.parent.parent.name)
             except (OSError, ValueError):
                 continue  # a damaged file must not stop the run; it was validated on arrival

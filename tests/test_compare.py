@@ -184,6 +184,8 @@ def test_adopt_settings_and_results(settings):
     pending = [r["content"] for r in store.candidates("pending")]
     assert pending == ["[2025-03-01] Alex bought the QNAP TS-464 NAS for home backups."]
     assert all(store.is_done(c.key) for c in src.conversations())  # normal runs skip them now
+    # ...and when they continue, only the messages after the adopted ones are extracted.
+    assert all(store.messages_done(c.ref) == len(c.messages) for c in src.conversations())
 
     # Adopting a second variant's results does not queue duplicates for the same conversations.
     again = cmp.adopt(store, exp_id, exp["variants"][0]["id"], settings=False, results=True)
@@ -308,6 +310,21 @@ def test_old_databases_gain_the_snapshot_column(tmp_path):
     con.close()
     store = Store(db)
     assert "settings" in {r["name"] for r in store.db.execute("PRAGMA table_info(variants)")}
+    store.close()
+
+
+def test_old_databases_gain_the_result_hash_columns(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE experiment_results (id INTEGER PRIMARY KEY, variant_id INTEGER, conversation_id TEXT, "
+                "conversation_key TEXT NOT NULL, memories TEXT)")
+    con.commit()
+    con.close()
+    store = Store(db)
+    cols = {r["name"] for r in store.db.execute("PRAGMA table_info(experiment_results)")}
+    assert {"conversation_ref", "message_hashes"} <= cols
     store.close()
 
 

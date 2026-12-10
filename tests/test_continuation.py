@@ -3,7 +3,7 @@ from dataclasses import replace
 from memory_ingest.jobs import run_extract
 from memory_ingest.models import Conversation, Message
 from memory_ingest.pipeline import model_inputs
-from memory_ingest.pipeline.continuation import messages_already_done, new_part
+from memory_ingest.pipeline.continuation import message_hashes, messages_already_done, new_part
 from memory_ingest.sources.base import Source
 from memory_ingest.store import Store
 
@@ -49,7 +49,8 @@ def test_new_part_keeps_two_messages_of_context():
 
 def test_progress_falls_back_to_the_last_processed_version():
     c = conv(6)
-    assert messages_already_done(c, 3, None) == 3
+    assert messages_already_done(c, message_hashes(c.messages[:3]), None) == 3
+    assert messages_already_done(c, message_hashes(c.messages), None) == 6
     assert messages_already_done(c, None, None) == 0
     assert messages_already_done(c, None, "2025-05-01T09:02:30+00:00") == 3  # messages 0-2 are no later
     undated = replace(c, messages=[replace(m, created_at="") for m in c.messages])
@@ -123,4 +124,34 @@ def test_quiet_after_leaves_recent_conversations_for_later(settings):
         quiet_after="2025-05-01T11:00:00+00:00",
     )
     assert stats.conversations_done == 1 and not store.is_done(recent.key)
+    store.close()
+
+
+def test_an_edited_message_is_extracted_again_from_the_edit(settings):
+    store = Store(settings.db)
+    run_extract(settings, ListSource([conv(6)]), store, llm=FakeLLM(), include_notes=False)
+    # Same length, but message 3 was edited (or another branch was chosen): from there on is new.
+    edited = conv(6, updated="2025-05-02T10:00:00Z")
+    edited.messages[3] = replace(edited.messages[3], text="message 3, edited")
+    llm = FakeLLM()
+    stats = run_extract(settings, ListSource([edited]), store, llm=llm, include_notes=False)
+    assert stats.conversations_done == 1 and stats.conversations_unchanged == 0
+    sent = llm.calls[0]
+    assert "message 0" not in sent and "[User, earlier] message 2" in sent
+    assert "[Assistant] message 3, edited" in sent and "[Assistant] message 5" in sent
+    store.close()
+
+
+def test_times_without_a_timezone_are_taken_as_utc(settings):
+    store = Store(settings.db)
+    naive = replace(conv(2), id="c2", updated_at="2025-05-01T12:00:00")  # no zone
+    stats = run_extract(
+        settings,
+        ListSource([conv(2), naive]),
+        store,
+        llm=FakeLLM(),
+        include_notes=False,
+        quiet_after="2025-05-01T11:00:00+00:00",
+    )
+    assert stats.conversations_total == 1 and stats.conversations_done == 1
     store.close()

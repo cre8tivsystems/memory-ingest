@@ -67,21 +67,19 @@ async function loadSources() {
   const keep = sel.value;
   try {
     const data = await api("/api/sources");
-    $("#import-dir").textContent = data.import_dir;
+    $("#import-dir").textContent = data.import_dir + (data.error ? ` (${data.error})` : "");
     sel.replaceChildren();
     const usable = data.entries.filter((e) => e.type);
-    if (!usable.length) {
-      sel.append(el("option", { value: "" }, data.error || "No exports found: put one in the import folder"));
-      $("#source-preview").replaceChildren();
-      return;
-    }
     for (const e of usable) {
       if (e.path === "@inbox") { sel.append(el("option", { value: e.path }, e.label)); continue; }
       const name = e.path === "." ? "(the import folder itself)" : e.path;
       sel.append(el("option", { value: e.path }, `${name}  ·  ${state.meta.sources[e.type] || e.type}`));
     }
+    if (!usable.some((e) => e.path !== "@inbox")) {
+      sel.append(el("option", { value: "", disabled: true }, data.error || "No exports found: put one in the import folder"));
+    }
     if (!keep && usable.length > 1) sel.value = usable[1].path; // an export, rather than the inbox, by default
-    if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
+    if (keep && [...sel.options].some((o) => o.value === keep)) sel.value = keep;
     previewSource();
   } catch (e) {
     toast(e.message, true);

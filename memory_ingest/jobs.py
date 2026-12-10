@@ -13,7 +13,7 @@ from .config import Settings
 from .destinations import Destination
 from .llm import LLMClient
 from .pipeline import build_prompt, extract_candidates
-from .pipeline.continuation import messages_already_done, new_part, parse_time
+from .pipeline.continuation import message_hashes, messages_already_done, new_part, parse_time
 from .sources import Source
 from .store import Store, row_to_candidate
 
@@ -67,7 +67,7 @@ def run_extract(settings: Settings, source: Source, store: Store, *, limit: int 
         for c in convs:
             if store.is_done(c.key):
                 continue
-            done = messages_already_done(c, store.messages_done(c.ref), store.last_done_version(c.ref))
+            done = messages_already_done(c, store.done_hashes(c.ref), store.last_done_version(c.ref))
             part = new_part(c, done)
             if part is None:
                 unchanged.append(c)
@@ -78,7 +78,7 @@ def run_extract(settings: Settings, source: Source, store: Store, *, limit: int 
     run_id = store.start_run(str(source.path), source.name, llm.model if llm else None)
     for c in unchanged:  # a newer version with no new messages (e.g. only renamed): nothing to extract
         store.mark(c.key, run_id, c.title, "done", 0)
-        store.set_messages_done(c.ref, len(c.messages))
+        store.set_done(c.ref, message_hashes(c.messages))
         stats.conversations_unchanged += 1
 
     if include_notes:
@@ -126,7 +126,7 @@ def run_extract(settings: Settings, source: Source, store: Store, *, limit: int 
             continue
         n = store.add_candidates(cands, run_id, conv.key, status)
         store.mark(conv.key, run_id, conv.title, "done", n)
-        store.set_messages_done(conv.ref, len(conv.messages))
+        store.set_done(conv.ref, message_hashes(conv.messages))
         stats.conversations_done += 1
         stats.candidates_added += n
         progress({"event": "conversation", "index": i, "todo": len(todo), "title": conv.title,

@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS experiment_results (
     variant_id INTEGER NOT NULL REFERENCES variants(id) ON DELETE CASCADE,
     conversation_id TEXT NOT NULL,
     conversation_key TEXT NOT NULL,
+    conversation_ref TEXT,
+    message_hashes TEXT,
     title TEXT,
     date TEXT,
     chars INTEGER,
@@ -90,6 +92,7 @@ CREATE TABLE IF NOT EXISTS experiment_results (
 CREATE TABLE IF NOT EXISTS progress (
     conversation TEXT PRIMARY KEY,   -- source:id
     messages INTEGER NOT NULL,       -- how many messages have been extracted
+    hashes TEXT NOT NULL,            -- JSON list: a short hash of each of them, to notice edits
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS devices (
@@ -133,7 +136,12 @@ class Store:
         if "settings" not in cols:
             # The settings in effect when a comparison was created (see compare.snapshot).
             self.db.execute("ALTER TABLE variants ADD COLUMN settings TEXT")
-            self.db.commit()
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(experiment_results)")}
+        if "conversation_ref" not in cols:
+            # So that adopting a comparison's results records which messages they cover.
+            self.db.execute("ALTER TABLE experiment_results ADD COLUMN conversation_ref TEXT")
+            self.db.execute("ALTER TABLE experiment_results ADD COLUMN message_hashes TEXT")
+        self.db.commit()
 
     def close(self) -> None:
         self.db.close()
@@ -165,14 +173,20 @@ class Store:
             (key, run_id, title, status, candidates, error[:1000], now()))
         self.db.commit()
 
+    def done_hashes(self, ref: str) -> list[str] | None:
+        """Hashes of the messages of conversation `ref` that have been extracted, in order."""
+        row = self.db.execute("SELECT hashes FROM progress WHERE conversation=?", (ref,)).fetchone()
+        return json.loads(row["hashes"]) if row else None
+
     def messages_done(self, ref: str) -> int | None:
         row = self.db.execute("SELECT messages FROM progress WHERE conversation=?", (ref,)).fetchone()
         return row["messages"] if row else None
 
-    def set_messages_done(self, ref: str, n: int) -> None:
-        self.db.execute("INSERT INTO progress (conversation, messages, updated_at) VALUES (?,?,?) "
+    def set_done(self, ref: str, hashes: list[str]) -> None:
+        self.db.execute("INSERT INTO progress (conversation, messages, hashes, updated_at) VALUES (?,?,?,?) "
                         "ON CONFLICT(conversation) DO UPDATE SET messages=excluded.messages, "
-                        "updated_at=excluded.updated_at", (ref, n, now()))
+                        "hashes=excluded.hashes, updated_at=excluded.updated_at",
+                        (ref, len(hashes), json.dumps(hashes), now()))
         self.db.commit()
 
     def last_done_version(self, ref: str) -> str | None:

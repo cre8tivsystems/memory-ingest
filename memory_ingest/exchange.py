@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 from .models import Conversation, Message
+from .pipeline.continuation import parse_time
 
 FORMAT = "memory-ingest/conversation-v1"
 MAX_MESSAGES = 20_000
@@ -45,6 +46,14 @@ def _str(d: dict, key: str, limit: int = 500, required: bool = False) -> str:
     return v
 
 
+def _time(d: dict, key: str) -> str:
+    """An ISO 8601 time or empty. One without a timezone is taken as UTC (see parse_time)."""
+    v = _str(d, key, 40)
+    if v and parse_time(v) is None:
+        raise ValueError(f"{key} is not an ISO 8601 time")
+    return v
+
+
 def from_wire(d: Any, device: str = "") -> Conversation:
     """Validate and convert. Raises ValueError with a short reason on anything malformed."""
     if not isinstance(d, dict) or d.get("format") != FORMAT:
@@ -65,7 +74,7 @@ def from_wire(d: Any, device: str = "") -> Conversation:
         text = _str(m, "text", MAX_TEXT)
         total += len(text)
         if text.strip():
-            messages.append(Message(m["role"], text, _str(m, "created_at", 40)))
+            messages.append(Message(m["role"], text, _time(m, "created_at")))
     if total > MAX_TOTAL:
         raise ValueError("conversation is too large")
     if not messages:
@@ -77,7 +86,7 @@ def from_wire(d: Any, device: str = "") -> Conversation:
     extra = [t for t in (project.lower(), f"device-{device}" if device else "") if t]
     return Conversation(
         source=source, id=cid, title=_str(d, "title", 500),
-        created_at=_str(d, "created_at", 40), updated_at=_str(d, "updated_at", 40) or _str(d, "created_at", 40),
+        created_at=_time(d, "created_at"), updated_at=_time(d, "updated_at") or _time(d, "created_at"),
         messages=messages, summary=_str(d, "summary", 20_000),
         tags=sorted({t.lower() for t in [*tags[:10], *extra] if t}),
     )
