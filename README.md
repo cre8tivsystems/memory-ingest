@@ -38,7 +38,7 @@ export folder ──► source adapter ──► LLM extraction ──► review
 
 | Source | What to point it at | Notes |
 |---|---|---|
-| Claude.ai export | the unzipped export folder | Conversations, plus Claude's saved memory, which is imported directly with no LLM |
+| Claude.ai export | the unzipped export folder | Conversations, plus Claude's saved memory, which is imported directly with no LLM. Claude Code in the cloud too: channel days in which you wrote or answered something, session text, and the channel's memory |
 | ChatGPT export | the unzipped folder or `conversations.json` | Follows the branch you ended on; edited-away branches are ignored |
 | Claude Code | `~/.claude/projects` or one project folder | Text you typed and Claude's replies; tool output and subagents are skipped |
 | Inbox | sessions your devices send (see below) | Always first in the Run page's list; picked by default only when there is no export |
@@ -109,16 +109,54 @@ loaded until you approve it in Review.
    the token it shows: it is shown once. A device token can only upload sessions; it cannot
    open the interface, read memories or change settings. Revoke it there if the computer is
    lost or retired.
-2. **Send sessions.** Each computer posts its sessions to `POST /api/ingest/conversations`
-   with `Authorization: Bearer <token>`. The push agent (`memory-ingest push`, run from a
-   Claude Code `SessionEnd` hook) does this for you; it arrives in the next release. Only the
-   text of your messages and Claude's replies is sent, never tool output or files.
+2. **Set up each computer** with the push agent (below). From then on each Claude Code
+   session is sent when it ends.
 3. **Turn on the schedule.** In Settings → Schedule, pick a time. Each day after that time
    the server extracts memories from new sessions. Sessions active in the last hour (you can
    change this) are left for the next run, since they may still be going.
 
 A session that continues after it was processed is not extracted again from the start: only
 the new messages are sent to the model, with the two before them for context.
+
+### The push agent
+
+On each computer (Python 3.11 or later; [pipx](https://pipx.pypa.io) keeps it in its own
+environment):
+
+```sh
+pipx install "git+https://github.com/cre8tivsystems/memory-ingest"
+memory-ingest agent setup --url http://192.168.1.20:8765 --token mi_...
+memory-ingest push --all        # once: the sessions already on this computer
+```
+
+`agent setup` checks the address and token with the server, saves them, and adds a
+`SessionEnd` hook to `~/.claude/settings.json` (your other settings and hooks are kept, and
+the old file is copied to `settings.json.memory-ingest.bak`). When a session ends, the hook
+starts `memory-ingest push` in the background and returns at once, so closing Claude Code
+never waits on the network.
+
+Each push sends every session changed since the last one, so a session whose hook never ran
+(a crash, a closed terminal) goes with the next. What leaves the computer is the text of your
+messages and Claude's replies, with anything that looks like a credential (API keys, tokens,
+passwords in URLs, private keys, card numbers) replaced by `[redacted]`; tool calls, tool
+output and file contents never do. If the server cannot be reached, uploads wait in a queue
+and go first next time.
+
+| Command | |
+|---|---|
+| `memory-ingest push` | send what changed since the last push |
+| `memory-ingest push --all` | look at every session; ones already sent are skipped |
+| `memory-ingest push --dry-run` | list what would be sent |
+| `memory-ingest agent status` | settings, hook, queue, last push, and whether the server answers |
+| `memory-ingest agent uninstall` | remove the hook |
+
+Settings are in `agent.toml` in the agent folder: `%APPDATA%\memory-ingest` on Windows,
+`~/Library/Application Support/memory-ingest` on macOS, `~/.config/memory-ingest`
+elsewhere (or `MEMORY_INGEST_AGENT_HOME`). The token can come from `MEMORY_INGEST_TOKEN`
+instead. To never send a project, add its folder name to `exclude_projects`. For a server
+behind Cloudflare Access, add the service token with `--header "CF-Access-Client-Id: ..."`
+and `--header "CF-Access-Client-Secret: ..."`. Problems are written to `agent.log` there.
+The hook runs the Python it was installed with; after reinstalling, run `agent setup` again.
 
 **Reaching the server.** Uploads skip the host-name check (they carry their own token), so
 any address that reaches port 8765 works. At home that is the server's LAN address; publish
@@ -215,7 +253,8 @@ To change what gets extracted, copy the prompt from
 
 `memory-ingest` sends conversation text to the LLM you configure and approved memories to the
 memory server you configure: nothing else, and no telemetry. Sessions uploaded by your
-devices are stored in the inbox folder until you delete them. Its state database holds the
+devices are stored in the inbox folder until you delete them. The push agent sends text only,
+with credentials redacted (see above), and only to the server you set it up with. Its state database holds the
 proposed memories and any API keys saved from the Settings page, so keep it somewhere private
 (in Docker it lives in the `/data` volume; `.gitignore` excludes it). Prefer environment
 variables for keys if you'd rather not store them.
@@ -234,7 +273,8 @@ come from its own page.
 - [x] Side-by-side model and prompt comparison
 - [x] Server side of continuous ingestion: device tokens, upload endpoint, inbox, daily
       schedule, extraction of only the new part of a continued session
-- [ ] Push agent: `memory-ingest push` from a Claude Code hook, with an offline queue
+- [x] Push agent: `memory-ingest push` from a Claude Code hook, with an offline queue
+- [x] Claude Code in the cloud, from the Claude.ai export
 - [ ] More destinations: Mem0, Basic Memory, plain Markdown / Obsidian
 
 ## Development

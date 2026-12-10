@@ -423,7 +423,8 @@ $("#device-form").addEventListener("submit", async (e) => {
     const url = local ? `http://<this-server's-address>:${location.port || 80}` : location.origin;
     $("#device-token-setup").textContent =
       `pipx install "git+https://github.com/cre8tivsystems/memory-ingest"\n` +
-      `memory-ingest agent setup --url ${url} --token ${r.token}`;
+      `memory-ingest agent setup --url ${url} --token ${r.token}\n` +
+      `memory-ingest push --all`;
     $("#device-token").hidden = false;
     loadDevices();
   } catch (err) { toast(err.message, true); }

@@ -86,3 +86,18 @@ def test_clean_candidates_filters_dedupes_and_labels():
     assert out[0].tags == ["auth", "test", "web-app", "webapp"]
     assert out[0].origin == "test:conversation:x"
     assert clean_candidates(raw[:1], c, date_prefix=False)[0].content.startswith("Alex chose")
+
+
+def test_redact_replaces_credentials_and_keeps_the_rest():
+    from memory_ingest.pipeline.filters import contains_secret, redact
+
+    cases = {
+        "key sk-ant-abcdefghijklmnopqrstuv here": "key [redacted] here",
+        "card 4111 1111 1111 1111 ok": "card [redacted] ok",
+        "order 1234567890123 ok": "order 1234567890123 ok",  # not a card number (Luhn)
+        "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\nafter": "[redacted]\nafter",
+        "plain text about NextAuth": "plain text about NextAuth",
+    }
+    for text, want in cases.items():
+        assert redact(text) == want
+    assert not contains_secret(redact("postgres://user:hunter22@db/x and ghp_" + "a" * 30))

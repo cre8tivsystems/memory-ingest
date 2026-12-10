@@ -10,6 +10,11 @@
   memory-ingest errors                     conversations that failed and will be retried
   memory-ingest compare PATH --variant ... compare models or prompts on a sample of conversations
   memory-ingest serve                      start the web interface (pip install "memory-ingest[web]")
+
+On each computer whose Claude Code sessions should reach a memory-ingest server:
+  memory-ingest agent setup --url URL --token TOKEN   save the server, add the Claude Code hook
+  memory-ingest push [--all] [--dry-run]              send sessions that changed (--all: every one)
+  memory-ingest agent status | uninstall              check, or remove the hook
 """
 from __future__ import annotations
 
@@ -270,6 +275,82 @@ def cmd_serve(s: Settings, args) -> int:
     return 0
 
 
+def cmd_push(args) -> int:
+    from . import agent
+
+    if args.hook:
+        agent.run_hook(sys.stdin.read() if not sys.stdin.isatty() else "")
+        return 0  # a hook never fails the session it ends
+    echo = None if args.quiet else print
+    res = agent.push(agent.load_config(), everything=args.all, dry_run=args.dry_run, echo=echo)
+    if args.quiet:
+        return 0
+    if res.skipped_lock:
+        print("another push is running; it will pick up these changes")
+    elif args.dry_run:
+        print(f"{res.sent} of {res.looked_at} session{'' if res.looked_at == 1 else 's'} would be sent")
+    elif not res.error or res.sent or res.queued:
+        n = res.looked_at
+        print(f"{n} session{'' if n == 1 else 's'} looked at: {res.sent} sent, {res.unchanged} already on the "
+              f"server, {res.rejected} rejected, {res.queued} queued"
+              + (f", {res.flushed} delivered from the queue" if res.flushed else ""))
+    if res.error:
+        print(res.error, file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_agent(args) -> int:
+    from . import agent
+
+    if args.action == "setup":
+        cfg = agent.load_config()
+        previous = cfg.url
+        cfg.url = (args.url or cfg.url).rstrip("/")
+        cfg.token = args.token or cfg.token
+        if args.projects:
+            cfg.projects_dir = args.projects
+        for h in args.header or []:
+            name, sep, value = h.partition(":")
+            if not sep or not name.strip():
+                print(f"--header needs Name: value, got {h!r}", file=sys.stderr)
+                return 2
+            cfg.headers[name.strip()] = value.strip()
+        if not cfg.url or not cfg.token:
+            print("give --url and --token (Settings > Devices on the server makes a token)", file=sys.stderr)
+            return 2
+        try:
+            who = agent.ping(cfg)
+        except (ConnectionError, agent.ServerError) as e:
+            print(f"cannot use the server: {e}", file=sys.stderr)
+            print("nothing was saved. Check the address (localhost only works on the server itself) "
+                  "and the token.", file=sys.stderr)
+            return 1
+        path = agent.save_config(cfg)
+        print(f"connected: the server knows this computer as {who.get('device')!r}; settings saved to {path}")
+        if previous and previous.lower() != cfg.url.lower():
+            print(f"this is a different server from before ({previous}): the next push sends it every session")
+        if not args.no_hook:
+            try:
+                what = agent.install_hook()
+            except ValueError as e:
+                print(f"hook not installed: {e}", file=sys.stderr)
+                return 1
+            print(f"Claude Code hook {what} in {agent.settings_file()}: sessions are sent when they end")
+        print("to send the sessions already on this computer: memory-ingest push --all")
+        return 0
+    if args.action == "status":
+        for k, v in agent.status(agent.load_config()).items():
+            print(f"{k:15} {v}")
+        return 0
+    if args.action == "uninstall":
+        removed = agent.uninstall_hook()
+        print("Claude Code hook removed" if removed else "no memory-ingest hook was installed")
+        print(f"settings and queue are kept in {agent.agent_home()}; delete that folder to remove them too")
+        return 0
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="memory-ingest", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -348,11 +429,33 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--import-dir", help="folder whose exports the UI can pick (default: current folder)")
     sv.add_argument("--reload", action="store_true", help="development: restart when the code changes")
     sv.set_defaults(func=cmd_serve)
+
+    pu = sub.add_parser("push", help="send this computer's Claude Code sessions to a memory-ingest server")
+    pu.add_argument("--all", action="store_true", help="look at every session, not only those changed since "
+                                                       "the last push (sessions already sent are skipped)")
+    pu.add_argument("--dry-run", action="store_true", help="list what would be sent; send nothing")
+    pu.add_argument("--quiet", action="store_true", help="print nothing (problems go to the agent log)")
+    pu.add_argument("--hook", action="store_true", help=argparse.SUPPRESS)  # run by the Claude Code hook
+    pu.set_defaults(func=cmd_push, agent=True)
+
+    ag = sub.add_parser("agent", help="set up this computer to send its sessions (see push)")
+    ag.add_argument("action", choices=["setup", "status", "uninstall"])
+    ag.add_argument("--url", help="the memory-ingest server, e.g. http://192.168.1.20:8765")
+    ag.add_argument("--token", help="a device token from Settings > Devices on the server")
+    ag.add_argument("--header", action="append", help='extra HTTP header, "Name: value" (repeatable), '
+                                                      "e.g. a Cloudflare Access service token")
+    ag.add_argument("--projects", help="Claude Code projects folder (default ~/.claude/projects)")
+    ag.add_argument("--no-hook", action="store_true", help="don't add the Claude Code SessionEnd hook")
+    ag.set_defaults(func=cmd_agent, agent=True)
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "agent", False):
+        # The agent has its own settings, and the hook runs in whatever folder a session was in,
+        # where a memory-ingest.toml (or a broken one) is not ours to read.
+        return args.func(args)
     settings = load_settings(args.config)
     if args.db:
         settings.db = args.db
