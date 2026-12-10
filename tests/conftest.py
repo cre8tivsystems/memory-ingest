@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -33,6 +34,21 @@ class FakeLLM:
             if needle in user:
                 return "<think>reasoning</think>```json\n" + json.dumps({"memories": memories}) + "\n```"
         return '{"memories": []}'
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    imports = tmp_path / "imports"
+    shutil.copytree(FIXTURES / "claude_export", imports / "claude-2026")
+    shutil.copytree(FIXTURES / "chatgpt", imports / "chatgpt")
+    (imports / "notes.txt").write_text("not an export")
+    for var in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "MEMORY_URL", "MEMORY_API_KEY", "MCP_MEMORY_API_KEY",
+                "MEMORY_INGEST_INBOX", "MEMORY_INGEST_UI_TOKEN", "MEMORY_INGEST_ALLOWED_HOSTS"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("MEMORY_INGEST_DB", str(tmp_path / "web.db"))
+    monkeypatch.setenv("MEMORY_INGEST_IMPORT_DIR", str(imports))
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
 
 
 @pytest.fixture

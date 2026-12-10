@@ -26,10 +26,19 @@ class Conversation:
     messages: list[Message]
     summary: str = ""    # a summary the source already provides, if any
     tags: list[str] = field(default_factory=list)
+    #: The first `context` messages were extracted before and are included only so the model
+    #: understands what follows (set when a conversation continued after it was processed).
+    context: int = 0
 
     @property
     def key(self) -> str:
+        """Identifies this version of the conversation: a change means new messages."""
         return f"{self.source}:{self.id}:{self.updated_at}"
+
+    @property
+    def ref(self) -> str:
+        """Identifies the conversation across versions."""
+        return f"{self.source}:{self.id}"
 
     @property
     def date(self) -> str:

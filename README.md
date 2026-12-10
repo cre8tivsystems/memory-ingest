@@ -41,6 +41,7 @@ export folder ──► source adapter ──► LLM extraction ──► review
 | Claude.ai export | the unzipped export folder | Conversations, plus Claude's saved memory, which is imported directly with no LLM |
 | ChatGPT export | the unzipped folder or `conversations.json` | Follows the branch you ended on; edited-away branches are ignored |
 | Claude Code | `~/.claude/projects` or one project folder | Text you typed and Claude's replies; tool output and subagents are skipped |
+| Inbox | sessions your devices send (see below) | Listed first on the Run page when anything has arrived |
 
 The format is detected automatically. Adding a source is one small class: see
 [`memory_ingest/sources`](memory_ingest/sources).
@@ -97,6 +98,40 @@ memory-ingest load
 
 On Windows PowerShell, set variables with `$env:LLM_API_KEY = "..."`; they last for that
 window only.
+
+## Sessions from several computers
+
+If you use Claude Code on more than one computer, each one can send its sessions to a
+single `memory-ingest` server, which extracts memories from them on a schedule. Nothing is
+loaded until you approve it in Review.
+
+1. **Add a device.** In Settings → Devices, name the computer and click *Add device*. Copy
+   the token it shows: it is shown once. A device token can only upload sessions; it cannot
+   open the interface, read memories or change settings. Revoke it there if the computer is
+   lost or retired.
+2. **Send sessions.** Each computer posts its sessions to `POST /api/ingest/conversations`
+   with `Authorization: Bearer <token>`. The push agent (`memory-ingest push`, run from a
+   Claude Code `SessionEnd` hook) does this for you; it arrives in the next release. Only the
+   text of your messages and Claude's replies is sent, never tool output or files.
+3. **Turn on the schedule.** In Settings → Schedule, pick a time. Each day after that time
+   the server extracts memories from new sessions. Sessions active in the last hour (you can
+   change this) are left for the next run, since they may still be going.
+
+A session that continues after it was processed is not extracted again from the start: only
+the new messages are sent to the model, with the two before them for context.
+
+**Reaching the server.** Uploads skip the host-name check (they carry their own token), so
+any address that reaches port 8765 works. At home that is the server's LAN address; publish
+the port on the LAN rather than `127.0.0.1` only. Away from home, use a VPN such as
+Tailscale or WireGuard, or a tunnel such as Cloudflare Tunnel that exposes only
+`/api/ingest/`. Behind Cloudflare Access, give the agent a service token. Claude Code on the
+web runs in Anthropic's cloud, so it can only reach a server on the public internet, through
+a tunnel, and its environment's network settings must allow that host.
+
+The upload body is `{"conversations": [...]}`, each in the
+[`memory-ingest/conversation-v1`](memory_ingest/exchange.py) format, optionally
+gzip-compressed (`Content-Encoding: gzip`). Limits per request: 25 MB sent, 200 MB
+uncompressed, 500 conversations.
 
 ## Comparing models and prompts
 
@@ -160,6 +195,7 @@ variables, overridden by command-line flags.
 | `MEMORY_INGEST_IMPORT_DIR` | web interface: the folder whose exports can be picked |
 | `MEMORY_INGEST_UI_TOKEN` | web interface: require this token (HTTP Basic password) |
 | `MEMORY_INGEST_ALLOWED_HOSTS` | web interface: extra host names it may be reached by, comma-separated (localhost always works) |
+| `MEMORY_INGEST_INBOX` | where uploaded sessions are kept (default: an `inbox` folder next to the database) |
 
 In the web interface, settings saved on the Settings page are stored in the state database.
 A setting given by an environment variable always wins and shows as locked.
@@ -178,7 +214,8 @@ To change what gets extracted, copy the prompt from
 ## Privacy
 
 `memory-ingest` sends conversation text to the LLM you configure and approved memories to the
-memory server you configure: nothing else, and no telemetry. Its state database holds the
+memory server you configure: nothing else, and no telemetry. Sessions uploaded by your
+devices are stored in the inbox folder until you delete them. Its state database holds the
 proposed memories and any API keys saved from the Settings page, so keep it somewhere private
 (in Docker it lives in the `/data` volume; `.gitignore` excludes it). Prefer environment
 variables for keys if you'd rather not store them.
@@ -195,7 +232,9 @@ come from its own page.
       progress, a review queue, import
 - [x] Docker image (`ghcr.io/cre8tivsystems/memory-ingest`) and compose example
 - [x] Side-by-side model and prompt comparison
-- [ ] Watched folders and scheduled ingestion of new Claude Code sessions
+- [x] Server side of continuous ingestion: device tokens, upload endpoint, inbox, daily
+      schedule, extraction of only the new part of a continued session
+- [ ] Push agent: `memory-ingest push` from a Claude Code hook, with an offline queue
 - [ ] More destinations: Mem0, Basic Memory, plain Markdown / Obsidian
 
 ## Development

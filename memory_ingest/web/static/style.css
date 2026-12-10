@@ -178,3 +178,9 @@ dialog { border: 1px solid var(--line); border-radius: var(--radius); background
 dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
 dialog .check { align-items: flex-start; margin: 0.5rem 0; }
 dialog .row { justify-content: flex-end; margin-top: 1rem; }
+
+/* devices */
+.mono { font-family: var(--mono); font-size: 0.85rem; }
+.token-box { margin-top: 1rem; padding: 0.9rem 1rem; border: 1px solid var(--accent); border-radius: var(--radius); background: var(--accent-soft); }
+.token-box pre { white-space: pre-wrap; word-break: break-all; margin: 0.25rem 0 0; padding: 0.6rem; background: var(--panel); border-radius: 8px; }
+.revoked td { color: var(--muted); text-decoration: line-through; }

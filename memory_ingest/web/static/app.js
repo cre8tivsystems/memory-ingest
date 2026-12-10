@@ -76,9 +76,11 @@ async function loadSources() {
       return;
     }
     for (const e of usable) {
+      if (e.path === "@inbox") { sel.append(el("option", { value: e.path }, e.label)); continue; }
       const name = e.path === "." ? "(the import folder itself)" : e.path;
       sel.append(el("option", { value: e.path }, `${name}  ·  ${state.meta.sources[e.type] || e.type}`));
     }
+    if (!keep && usable.length > 1) sel.value = usable[1].path; // an export, rather than the inbox, by default
     if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
     previewSource();
   } catch (e) {
@@ -391,8 +393,51 @@ $("#load-go").addEventListener("click", () => {
 
 $("#settings-form").addEventListener("input", () => { state.settingsDirty = true; });
 
+async function loadDevices() {
+  try {
+    const [d, sch] = await Promise.all([api("/api/devices"), api("/api/schedule")]);
+    const when = (t) => (t ? t.replace("T", " ").slice(0, 16) : "never");
+    $("#devices").replaceChildren(...(d.items.length ? d.items.map((x) => el("tr", { class: x.revoked_at ? "revoked" : null },
+      el("td", {}, x.name), el("td", {}, when(x.created_at)), el("td", {}, when(x.last_seen_at)), el("td", {}, x.uploads),
+      el("td", {}, x.revoked_at ? "revoked" : el("button", { class: "small danger", onclick: async () => {
+        if (!confirm(`Revoke ${x.name}? It will no longer be able to send sessions.`)) return;
+        try { await api(`/api/devices/${x.id}`, { method: "DELETE" }); loadDevices(); } catch (e) { toast(e.message, true); }
+      } }, "Revoke")))) : [el("tr", {}, el("td", { colspan: 5, class: "muted" }, "No devices yet."))]));
+    const inbox = sch.inbox;
+    const n = (k, one, many) => `${k} ${k === 1 ? one : many}`;
+    $("#schedule-status").textContent = `Inbox: ${n(inbox.conversations, "session", "sessions")} from ${n(inbox.devices, "device", "devices")}, ` +
+      `${inbox.waiting} not yet extracted. ` + (sch.enabled ? `Next run at ${sch.time}` : "Schedule is off") +
+      (sch.last_run ? `; last run ${sch.last_run}.` : ".");
+  } catch (e) { toast(e.message, true); }
+}
+
+$("#device-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = e.target.elements.name.value.trim();
+  if (!name) return toast("Give the device a name", true);
+  try {
+    const r = await api("/api/devices", { method: "POST", body: { name } });
+    e.target.reset();
+    $("#device-token-name").textContent = r.name;
+    $("#device-token-value").value = r.token;
+    // localhost works only on this computer: the device needs this server's network address.
+    const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+    const url = local ? `http://<this-server's-address>:${location.port || 80}` : location.origin;
+    $("#device-token-setup").textContent =
+      `pipx install "git+https://github.com/cre8tivsystems/memory-ingest"\n` +
+      `memory-ingest agent setup --url ${url} --token ${r.token}`;
+    $("#device-token").hidden = false;
+    loadDevices();
+  } catch (err) { toast(err.message, true); }
+});
+$("#device-token-copy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText($("#device-token-value").value); toast("Copied"); }
+  catch { $("#device-token-value").select(); toast("Press Ctrl+C to copy", true); }
+});
+
 async function loadSettings() {
   state.settingsDirty = false;
+  loadDevices();
   try {
     const data = await api("/api/settings");
     const form = $("#settings-form");
@@ -518,7 +563,7 @@ async function prepareCompareForm() {
     cmp.settings = sets.settings;
     const sel = $("#cmp-path"), keep = sel.value || $("#source-path").value;
     sel.replaceChildren(...srcs.entries.filter((e) => e.type).map((e) =>
-      el("option", { value: e.path }, e.path === "." ? "(the import folder itself)" : e.path)));
+      el("option", { value: e.path }, e.label || (e.path === "." ? "(the import folder itself)" : e.path))));
     if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
   } catch (e) { toast(e.message, true); }
   if (!$("#cmp-variants").children.length) { addVariant(); addVariant(); }

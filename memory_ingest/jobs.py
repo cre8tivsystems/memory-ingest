@@ -13,6 +13,7 @@ from .config import Settings
 from .destinations import Destination
 from .llm import LLMClient
 from .pipeline import build_prompt, extract_candidates
+from .pipeline.continuation import messages_already_done, new_part, parse_time
 from .sources import Source
 from .store import Store, row_to_candidate
 
@@ -33,6 +34,7 @@ class ExtractStats:
     conversations_total: int = 0
     conversations_done: int = 0
     conversations_failed: int = 0
+    conversations_unchanged: int = 0  # newer version but no new messages
     candidates_added: int = 0
     stopped: bool = False
     errors: list[str] = field(default_factory=list)
@@ -41,23 +43,43 @@ class ExtractStats:
 def run_extract(settings: Settings, source: Source, store: Store, *, limit: int | None = None,
                 include_notes: bool = True, include_conversations: bool = True,
                 auto_approve: bool = False, llm: LLMClient | None = None,
-                llm_factory: Callable[[], LLMClient] | None = None,
+                llm_factory: Callable[[], LLMClient] | None = None, quiet_after: str | None = None,
                 progress: Progress = _noop, should_stop: Callable[[], bool] = _never) -> ExtractStats:
     """`llm` or `llm_factory` supplies the model; the factory is only called if some
     conversation still needs extracting, so an offline model does not block importing
-    saved memories or re-running a finished export."""
+    saved memories or re-running a finished export.
+
+    A conversation that continued after it was processed has only its new messages
+    extracted. `quiet_after` (ISO time) leaves out conversations active after that moment,
+    for example sessions that may still be in progress."""
     stats = ExtractStats()
     status = "approved" if auto_approve else "pending"
     x = settings.extraction
     system = build_prompt(x.subject, x.max_memories, x.prompt_file or None, x.prompt or None)  # fail fast
-    todo = []
+    todo: list = []  # (conversation as found, the part of it still to extract)
+    unchanged = []
     if include_conversations:
         convs = sorted(source.conversations(), key=lambda c: c.created_at)
+        if quiet_after:
+            cutoff = parse_time(quiet_after)
+            convs = [c for c in convs if (t := parse_time(c.updated_at)) is None or cutoff is None or t <= cutoff]
         stats.conversations_total = len(convs)
-        todo = [c for c in convs if not store.is_done(c.key)]
+        for c in convs:
+            if store.is_done(c.key):
+                continue
+            done = messages_already_done(c, store.messages_done(c.ref), store.last_done_version(c.ref))
+            part = new_part(c, done)
+            if part is None:
+                unchanged.append(c)
+            else:
+                todo.append((c, part))
         if limit:
             todo = todo[:limit]
     run_id = store.start_run(str(source.path), source.name, llm.model if llm else None)
+    for c in unchanged:  # a newer version with no new messages (e.g. only renamed): nothing to extract
+        store.mark(c.key, run_id, c.title, "done", 0)
+        store.set_messages_done(c.ref, len(c.messages))
+        stats.conversations_unchanged += 1
 
     if include_notes:
         for note in source.notes():
@@ -79,7 +101,7 @@ def run_extract(settings: Settings, source: Source, store: Store, *, limit: int 
         store.db.commit()
     progress({"event": "start", "todo": len(todo), "total": stats.conversations_total,
               "model": llm.model if llm else None})
-    for i, conv in enumerate(todo, 1):
+    for i, (conv, part) in enumerate(todo, 1):
         if should_stop():
             stats.stopped = True
             break
@@ -89,7 +111,7 @@ def run_extract(settings: Settings, source: Source, store: Store, *, limit: int 
             continue
         started = time.time()
         try:
-            cands = extract_candidates(conv, llm, system, chunk_chars=x.chunk_chars,
+            cands = extract_candidates(part, llm, system, chunk_chars=x.chunk_chars,
                                        overlap_chars=x.overlap_chars, date_prefix=x.date_prefix)
         except Exception as e:  # one bad conversation must not stop the run; it is retried next time
             store.mark(conv.key, run_id, conv.title, "error", 0, repr(e))
@@ -104,10 +126,12 @@ def run_extract(settings: Settings, source: Source, store: Store, *, limit: int 
             continue
         n = store.add_candidates(cands, run_id, conv.key, status)
         store.mark(conv.key, run_id, conv.title, "done", n)
+        store.set_messages_done(conv.ref, len(conv.messages))
         stats.conversations_done += 1
         stats.candidates_added += n
         progress({"event": "conversation", "index": i, "todo": len(todo), "title": conv.title,
-                  "candidates": n, "seconds": round(time.time() - started, 1)})
+                  "candidates": n, "seconds": round(time.time() - started, 1),
+                  "new_messages": len(part.messages) - part.context if part.context else None})
 
     store.finish_run(run_id, stats.__dict__)
     progress({"event": "done", "stats": stats.__dict__})

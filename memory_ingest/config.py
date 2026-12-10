@@ -62,17 +62,27 @@ class DestinationSettings:
 
 
 @dataclass
+class ScheduleSettings:
+    enabled: bool = False
+    time: str = "02:30"       # local time, HH:MM: extract newly arrived sessions daily
+    quiet_minutes: int = 60   # leave sessions active within this many minutes for the next run
+
+
+@dataclass
 class Settings:
     db: str = "./memory-ingest.db"
     import_dir: str = ""      # web UI: folder whose contents can be picked as sources
     llm: LLMSettings = field(default_factory=LLMSettings)
     extraction: ExtractionSettings = field(default_factory=ExtractionSettings)
     destination: DestinationSettings = field(default_factory=DestinationSettings)
+    schedule: ScheduleSettings = field(default_factory=ScheduleSettings)
+    inbox_dir: str = ""       # where uploaded sessions are kept (default: "inbox" next to the database)
 
 
 ENV = {
     "MEMORY_INGEST_DB": ("db", None),
     "MEMORY_INGEST_IMPORT_DIR": ("import_dir", None),
+    "MEMORY_INGEST_INBOX": ("inbox_dir", None),
     "LLM_BASE_URL": ("llm", "base_url"),
     "LLM_API_KEY": ("llm", "api_key"),
     "LLM_MODEL": ("llm", "model"),
@@ -89,7 +99,7 @@ def _apply(obj, values: dict) -> None:
         if k not in known:
             raise ValueError(f"unknown setting {k!r} in {type(obj).__name__}")
         current = getattr(obj, k)
-        if isinstance(current, (LLMSettings, ExtractionSettings, DestinationSettings)):
+        if isinstance(current, (LLMSettings, ExtractionSettings, DestinationSettings, ScheduleSettings)):
             _apply(current, v)
         else:
             setattr(obj, k, type(current)(v) if not isinstance(current, bool) else _bool(v))
@@ -125,6 +135,7 @@ EDITABLE = {
     "extraction.overlap_chars": int, "extraction.date_prefix": bool, "extraction.prompt": str,
     "destination.type": str, "destination.url": str, "destination.api_key": str,
     "destination.dedupe_threshold": float,
+    "schedule.enabled": bool, "schedule.time": str, "schedule.quiet_minutes": int,
 }
 SECRETS = {"llm.api_key", "destination.api_key"}
 
@@ -179,9 +190,25 @@ def settings_problem(s: Settings) -> str | None:
         return "Max output tokens must be at least 256 and the timeout at least 1 second"
     if not 0 <= s.destination.dedupe_threshold <= 1:
         return "Duplicate threshold must be between 0 and 1"
+    if parse_hhmm(s.schedule.time) is None:
+        return "Schedule time must be HH:MM, 24-hour, e.g. 02:30"
+    if not 0 <= s.schedule.quiet_minutes <= 7 * 24 * 60:
+        return "Quiet minutes must be between 0 and 10080 (a week)"
     if x.prompt.strip():
         try:
             build_prompt(x.subject, x.max_memories, prompt=x.prompt)
         except ValueError as e:
             return str(e)
     return None
+
+
+def parse_hhmm(value: str) -> tuple[int, int] | None:
+    try:
+        h, m = (int(x) for x in value.strip().split(":"))
+    except (ValueError, AttributeError):
+        return None
+    return (h, m) if 0 <= h <= 23 and 0 <= m <= 59 else None
+
+
+def inbox_path(s: Settings) -> Path:
+    return Path(s.inbox_dir).expanduser() if s.inbox_dir else Path(s.db).expanduser().resolve().parent / "inbox"

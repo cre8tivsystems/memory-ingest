@@ -40,7 +40,8 @@ def describe(ev: dict) -> str | None:
         dry = " (dry run: nothing will be written)" if ev.get("dry_run") else ""
         return f"{ev['todo']} approved candidates{dry}"
     if e == "conversation":
-        return f"{ev['candidates']} candidates in {ev['seconds']}s: {ev['title'] or '(untitled)'}"
+        more = f" (continued: {ev['new_messages']} new messages)" if ev.get("new_messages") else ""
+        return f"{ev['candidates']} candidates in {ev['seconds']}s: {ev['title'] or '(untitled)'}{more}"
     if e == "error":
         return f"FAILED {ev['title'] or '(untitled)'}: {ev['error']} (retried next run)"
     if e == "failed":

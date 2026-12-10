@@ -3,6 +3,9 @@
 
 db = "./memory-ingest.db"
 
+# Sessions sent by your devices wait in the inbox until extracted.
+# inbox_dir = "/data/inbox"   # default: an "inbox" folder next to the database
+
 [llm]
 # Any OpenAI-compatible server: Ollama, LM Studio, vLLM, llama.cpp, OpenAI, OpenRouter...
 base_url = "http://localhost:11434/v1"
@@ -23,3 +26,9 @@ prompt_file = ""      # optional: your own prompt; may use {subject} and {max_me
 type = "mcp-memory-service"
 url = "http://localhost:8000"
 dedupe_threshold = 0.95   # skip a memory if the store already holds one this similar; 0 disables
+
+
+[schedule]
+enabled = false        # extract new sessions from the inbox once a day; results go to Review
+time = "02:30"         # local time, HH:MM
+quiet_minutes = 60     # leave sessions active this recently for the next run
