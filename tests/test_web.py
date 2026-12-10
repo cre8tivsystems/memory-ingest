@@ -15,20 +15,6 @@ H = {"X-Requested-With": "memory-ingest"}
 NAS = [{"content": "Alex bought a QNAP TS-464 for home backups.", "type": "decision", "tags": ["home-lab"]}]
 
 
-@pytest.fixture
-def env(tmp_path, monkeypatch):
-    imports = tmp_path / "imports"
-    shutil.copytree(FIXTURES / "claude_export", imports / "claude-2026")
-    shutil.copytree(FIXTURES / "chatgpt", imports / "chatgpt")
-    (imports / "notes.txt").write_text("not an export")
-    for var in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "MEMORY_URL", "MEMORY_API_KEY", "MCP_MEMORY_API_KEY"):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("MEMORY_INGEST_DB", str(tmp_path / "web.db"))
-    monkeypatch.setenv("MEMORY_INGEST_IMPORT_DIR", str(imports))
-    monkeypatch.chdir(tmp_path)
-    return tmp_path
-
-
 def make_client(llm=None, dest_url=None, **kw):
     def destination(s):
         return open_destination("mcp-memory-service", dest_url, s.destination.api_key)

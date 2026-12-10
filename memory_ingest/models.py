@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 MEMORY_TYPES = ("fact", "decision", "preference", "learning", "project", "person")
 
@@ -26,10 +27,19 @@ class Conversation:
     messages: list[Message]
     summary: str = ""    # a summary the source already provides, if any
     tags: list[str] = field(default_factory=list)
+    #: The first `context` messages were extracted before and are included only so the model
+    #: understands what follows (set when a conversation continued after it was processed).
+    context: int = 0
 
     @property
     def key(self) -> str:
+        """Identifies this version of the conversation: a change means new messages."""
         return f"{self.source}:{self.id}:{self.updated_at}"
+
+    @property
+    def ref(self) -> str:
+        """Identifies the conversation across versions."""
+        return f"{self.source}:{self.id}"
 
     @property
     def date(self) -> str:
@@ -63,3 +73,21 @@ class Note:
 
 def content_hash(text: str) -> str:
     return hashlib.sha256(" ".join(text.lower().split()).encode("utf-8")).hexdigest()[:16]
+
+
+# Helpers with no dependencies, used by the pipeline, the exchange format and the server.
+
+def parse_time(value: str) -> datetime | None:
+    """An ISO 8601 time, always timezone-aware (a time without a zone is taken as UTC), so any
+    two can be compared."""
+    if not value:
+        return None
+    try:
+        t = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=UTC)
+
+
+def message_hashes(messages) -> list[str]:
+    return [hashlib.sha256(f"{m.role}\0{m.text}".encode()).hexdigest()[:16] for m in messages]

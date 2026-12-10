@@ -16,11 +16,17 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import os
+import re
 import secrets
 import threading
+import traceback
+import zlib
 from collections.abc import Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import Body, FastAPI, HTTPException, Request
@@ -36,21 +42,30 @@ from ..config import (
     effective_settings,
     env_locked,
     get_value,
+    inbox_path,
     load_settings,
+    parse_hhmm,
     set_value,
     settings_problem,
 )
 from ..destinations import DESTINATIONS, Destination, open_destination
+from ..exchange import from_wire
 from ..jobs import run_extract, run_load
 from ..llm import LLMClient
 from ..models import MEMORY_TYPES
 from ..pipeline import DEFAULT_PROMPT, model_inputs
+from ..pipeline.continuation import message_hashes, parse_time
 from ..sources import BY_NAME, open_source
 from ..store import STATUSES, Store
 from .runner import JobRunner
 
 STATIC = Path(__file__).parent / "static"
 CSRF_HEADER = "x-requested-with"
+INBOX = "@inbox"
+UPLOAD_PATH = "/api/ingest/"
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024        # compressed request body
+MAX_UPLOAD_EXPANDED = 200 * 1024 * 1024    # after gzip
+MAX_CONVERSATIONS_PER_UPLOAD = 500
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
@@ -73,7 +88,8 @@ def _row(r) -> dict:
 def create_app(config_path: str | None = None, *,
                llm_factory: Callable[[Settings], LLMClient] | None = None,
                destination_factory: Callable[[Settings], Destination] | None = None,
-               ui_token: str | None = None, allowed_hosts: list[str] | None = None) -> FastAPI:
+               ui_token: str | None = None, allowed_hosts: list[str] | None = None,
+               start_scheduler: bool = True) -> FastAPI:
     base = load_settings(config_path)
     token = ui_token if ui_token is not None else os.environ.get("MEMORY_INGEST_UI_TOKEN", "")
     if allowed_hosts is None:
@@ -119,13 +135,92 @@ def create_app(config_path: str | None = None, *,
             raise HTTPException(404, f"{rel} not found in the import folder")
         return path
 
-    app = FastAPI(title="memory-ingest", version=__version__, docs_url="/api/docs", openapi_url="/api/openapi.json")
+    # -------------------------------------------------------------- daily schedule
+
+    def schedule_tick(now: datetime | None = None) -> dict | None:
+        """Start the scheduled extraction if it is due: enabled, past today's time, not yet
+        run today, and nothing else running (then it is tried again on the next tick).
+        Returns the job it started, if any."""
+        now = now or datetime.now().astimezone()
+        s = settings()
+        sched = s.schedule
+        hhmm = parse_hhmm(sched.time)
+        if not sched.enabled or hhmm is None or (now.hour, now.minute) < hhmm:
+            return None
+        today = now.date().isoformat()
+        st = store()
+        try:
+            if st.get_meta("schedule.last_run") == today or runner.busy:
+                return None
+            src = pick_source(s, INBOX)
+            if not any(True for _ in src.conversations()):
+                st.set_meta("schedule.last_run", today)  # nothing has arrived: done for today
+                return None
+            quiet_after = (now - timedelta(minutes=sched.quiet_minutes)).astimezone(UTC).isoformat()
+
+            def job(progress, should_stop):
+                jst = Store(base.db)
+                try:
+                    run_extract(s, src, jst, include_notes=False, llm_factory=lambda: llm_factory(s),
+                                quiet_after=quiet_after, progress=progress, should_stop=should_stop)
+                finally:
+                    jst.close()
+
+            with queue_lock:
+                started = runner.start("extract", "Scheduled extraction of new sessions", job, scheduled=True)
+            st.set_meta("schedule.last_run", today)
+            return started
+        except RuntimeError:
+            return None  # another job started meanwhile; try again on the next tick
+        finally:
+            st.close()
+
+    stop_scheduler = threading.Event()
+
+    def scheduler_loop():
+        while not stop_scheduler.wait(30):
+            try:
+                schedule_tick()
+            except Exception:  # a bad tick must never kill the scheduler
+                traceback.print_exc()
+
+    @asynccontextmanager
+    async def _lifespan(_app):
+        thread = None
+        if start_scheduler:
+            thread = threading.Thread(target=scheduler_loop, daemon=True, name="scheduler")
+            thread.start()
+        yield
+        stop_scheduler.set()
+
+    def inbox_root(s: Settings) -> Path:
+        path = inbox_path(s)
+        path.mkdir(parents=True, exist_ok=True)
+        return path.resolve()
+
+    def pick_source(s: Settings, rel: str, source_type: str = "auto"):
+        """An export inside the import folder, or "@inbox" for sessions sent by devices."""
+        if rel == INBOX:
+            root = inbox_root(s)
+            return open_source(root, "inbox", root=root)
+        return open_source(inside_root(s, rel or "."), source_type, root=import_root(s))
+
+    def source_label(s: Settings, path: Path) -> str:
+        return INBOX if Path(path).resolve() == inbox_root(s) else str(Path(path).resolve().relative_to(import_root(s)))
+
+    app = FastAPI(title="memory-ingest", version=__version__, docs_url="/api/docs", openapi_url="/api/openapi.json",
+                  lifespan=_lifespan)
     app.state.runner = runner
+    app.state.schedule_tick = schedule_tick
 
     # -------------------------------------------------------------- auth and CSRF guard
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
+        if request.url.path.startswith(UPLOAD_PATH):
+            # Device uploads carry their own bearer token, checked by the endpoint. A browser
+            # cannot attach it, so the host, UI-token and CSRF checks below do not apply.
+            return await call_next(request)
         if request.url.path != "/api/health":
             host = _hostname(request.headers.get("host", ""))
             if "*" not in hosts and host not in hosts:
@@ -249,9 +344,10 @@ def create_app(config_path: str | None = None, *,
     def list_sources():
         s = settings()
         root = import_root(s)
+        # Uploaded sessions live outside the import folder, so they stay usable without it.
+        entries = [{"path": INBOX, "is_dir": True, "type": "inbox", "label": "Inbox: sessions sent by your devices"}]
         if not root.exists():
-            return {"import_dir": str(root), "entries": [], "error": "the import folder does not exist"}
-        entries = []
+            return {"import_dir": str(root), "entries": entries, "error": "the import folder does not exist"}
         candidates = [root] + sorted(p for p in root.iterdir() if not p.name.startswith("."))
         for p in candidates:
             if p.is_file() and p.suffix not in (".json", ".jsonl"):
@@ -264,7 +360,7 @@ def create_app(config_path: str | None = None, *,
     def preview_source(path: str, source_type: str = "auto"):
         s = settings()
         try:
-            src = open_source(inside_root(s, path), source_type, root=import_root(s))
+            src = pick_source(s, path, source_type)
             convs = list(src.conversations())
             notes = sum(1 for _ in src.notes())
         except (ValueError, FileNotFoundError) as e:
@@ -294,11 +390,11 @@ def create_app(config_path: str | None = None, *,
     @app.post("/api/jobs/extract")
     def start_extract(body: dict = Body(...)):
         s = settings()
-        path = inside_root(s, body.get("path") or ".")
         try:
-            src = open_source(path, body.get("source_type") or "auto", root=import_root(s))
+            src = pick_source(s, body.get("path") or ".", body.get("source_type") or "auto")
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
+        path = src.path
         limit = body.get("limit") or None
         include_conversations = body.get("include_conversations", True)
 
@@ -420,6 +516,116 @@ def create_app(config_path: str | None = None, *,
         finally:
             st.close()
 
+    # -------------------------------------------------------------- devices and uploads
+
+    @app.get("/api/devices")
+    def devices():
+        st = store()
+        try:
+            return {"items": [dict(r) for r in st.devices()]}
+        finally:
+            st.close()
+
+    @app.post("/api/devices")
+    def add_device(body: dict = Body(...)):
+        """Create an upload token for a computer. The token is returned only this once."""
+        name = body.get("name") if isinstance(body, dict) else None
+        if not isinstance(name, str):
+            raise HTTPException(400, "give the device a name")
+        name = name.strip()
+        st = store()
+        try:
+            token = st.create_device(name)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        finally:
+            st.close()
+        return {"name": name, "token": token}
+
+    @app.delete("/api/devices/{device_id}")
+    def revoke_device(device_id: int):
+        st = store()
+        try:
+            if not st.revoke_device(device_id):
+                raise HTTPException(404, "no such device, or already revoked")
+            return {"revoked": device_id}
+        finally:
+            st.close()
+
+    @app.post(UPLOAD_PATH + "conversations")
+    async def upload(request: Request):
+        """Receive conversations from `memory-ingest push`. Bearer device token; JSON body
+        {"conversations": [...]} in the exchange format, optionally gzip-compressed."""
+        auth = request.headers.get("authorization", "")
+        st = store()
+        try:
+            device = st.device_for_token(auth[7:].strip() if auth.lower().startswith("bearer ") else "")
+        finally:
+            st.close()
+        if device is None:
+            return JSONResponse({"detail": "unknown or revoked device token"}, status_code=401,
+                                headers={"WWW-Authenticate": "Bearer"})
+        if int(request.headers.get("content-length") or 0) > MAX_UPLOAD_BYTES:
+            return JSONResponse({"detail": "upload too large; send fewer conversations at once"}, status_code=413)
+        buf = bytearray()  # grows in place; `bytes +=` would copy the whole body for every chunk
+        async for chunk in request.stream():
+            buf += chunk
+            if len(buf) > MAX_UPLOAD_BYTES:
+                return JSONResponse({"detail": "upload too large"}, status_code=413)
+        raw = bytes(buf)
+        try:
+            if request.headers.get("content-encoding", "").lower() == "gzip":
+                raw = _gunzip(raw, MAX_UPLOAD_EXPANDED)
+            payload = json.loads(raw.decode("utf-8"))
+        except (OSError, EOFError, ValueError, UnicodeDecodeError, zlib.error) as e:
+            return JSONResponse({"detail": f"could not read the upload: {e}"}, status_code=400)
+        items = payload.get("conversations") if isinstance(payload, dict) else None
+        if not isinstance(items, list) or len(items) > MAX_CONVERSATIONS_PER_UPLOAD:
+            return JSONResponse({"detail": f"send a list of 1-{MAX_CONVERSATIONS_PER_UPLOAD} conversations"},
+                                status_code=400)
+        # The id makes the folder unique even for names that slug alike ("Work PC", "work-pc").
+        folder = inbox_root(settings()) / f"{slug(device['name'])}-{device['id']}"
+        accepted, unchanged, rejected = 0, 0, []
+        for item in items:
+            try:
+                conv = from_wire(item, device=slug(device["name"]))
+            except ValueError as e:
+                rejected.append({"id": str(item.get("id", "?"))[:80] if isinstance(item, dict) else "?",
+                                 "reason": str(e)})
+                continue
+            target = folder / conv.source / _file_name(conv.id)
+            if _keep_stored(target, conv):
+                unchanged += 1
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(".tmp")
+            tmp.write_text(json.dumps({**item, "device": slug(device["name"])}, ensure_ascii=False),
+                           encoding="utf-8")
+            tmp.replace(target)  # atomic: a scheduled run never reads half a file
+            accepted += 1
+        st = store()
+        try:
+            st.device_seen(device["id"], accepted)
+        finally:
+            st.close()
+        return {"device": device["name"], "accepted": accepted, "unchanged": unchanged, "rejected": rejected}
+
+    @app.get("/api/schedule")
+    def schedule_status():
+        s = settings()
+        st = store()
+        try:
+            last = st.get_meta("schedule.last_run")
+            src = pick_source(s, INBOX)
+            convs = list(src.conversations())
+            waiting = sum(1 for c in convs if not st.is_done(c.key))
+            devices_n = sum(1 for d in st.devices() if not d["revoked_at"])
+        finally:
+            st.close()
+        return {"enabled": s.schedule.enabled, "time": s.schedule.time, "quiet_minutes": s.schedule.quiet_minutes,
+                "last_run": last, "inbox": {"path": str(src.path), "conversations": len(convs),
+                                            "waiting": waiting, "devices": devices_n}}
+
     # -------------------------------------------------------------- comparisons
 
     @app.get("/api/experiments")
@@ -449,8 +655,7 @@ def create_app(config_path: str | None = None, *,
         if runner.busy:
             raise HTTPException(409, f"a {runner.job['kind']} job is already running")
         try:
-            src = open_source(inside_root(s, body.get("path") or "."), body.get("source_type") or "auto",
-                              root=import_root(s))
+            src = pick_source(s, body.get("path") or ".", body.get("source_type") or "auto")
             size = int(body.get("sample_size") or 5)
             if not 1 <= size <= 200:
                 raise ValueError("sample size must be between 1 and 200")
@@ -498,11 +703,11 @@ def create_app(config_path: str | None = None, *,
         if not exp:
             raise HTTPException(404, "no such comparison")
         try:
-            rel = Path(exp["source_path"]).resolve().relative_to(import_root(s))
+            rel = source_label(s, exp["source_path"])
         except ValueError:
             raise HTTPException(400, "this comparison's export is no longer inside the import folder") from None
         try:
-            src = open_source(inside_root(s, str(rel)), exp["source_type"], root=import_root(s))
+            src = pick_source(s, rel, exp["source_type"])
         except (ValueError, FileNotFoundError) as e:
             raise HTTPException(400, str(e)) from None
         return {"job": start_comparison(exp_id, s, src, f"Comparison #{exp_id}")}
@@ -582,6 +787,42 @@ def create_app(config_path: str | None = None, *,
         return FileResponse(STATIC / "index.html")
 
     return app
+
+
+def slug(text: str) -> str:
+    out = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return out[:60] or "device"
+
+
+def _file_name(conv_id: str) -> str:
+    """A file name for a conversation id: readable, portable (no ':'), and distinct for
+    distinct ids thanks to a hash of the exact id ("a:b" and "a_b" differ)."""
+    readable = re.sub(r"[^A-Za-z0-9._-]", "_", conv_id)[:80]
+    return f"{readable}-{hashlib.sha256(conv_id.encode()).hexdigest()[:12]}.json"
+
+
+def _keep_stored(target: Path, conv) -> bool:
+    """True if the stored copy should stay: it is the same as the one just received, or newer
+    (uploads can arrive out of order). Times are compared as times, not as text."""
+    if not target.exists():
+        return False
+    try:
+        old = from_wire(json.loads(target.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return False  # damaged: replace it
+    old_t, new_t = parse_time(old.updated_at), parse_time(conv.updated_at)
+    if old_t and new_t and old_t != new_t:
+        return old_t > new_t
+    return message_hashes(old.messages) == message_hashes(conv.messages)
+
+
+def _gunzip(data: bytes, limit: int) -> bytes:
+    """Decompress, refusing anything that expands past `limit` (a "zip bomb")."""
+    d = zlib.decompressobj(wbits=31)
+    out = d.decompress(data, limit + 1)
+    if len(out) > limit or d.unconsumed_tail:
+        raise ValueError("upload expands too far")
+    return out + d.flush()
 
 
 def _safe_detect(cls, path: Path) -> bool:

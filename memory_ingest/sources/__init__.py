@@ -7,9 +7,10 @@ from .base import Source
 from .chatgpt_export import ChatGPTExport
 from .claude_code import ClaudeCodeSessions
 from .claude_export import ClaudeExport
+from .inbox import Inbox
 
 # Order matters for auto-detection: most specific first.
-SOURCES: list[type[Source]] = [ClaudeExport, ChatGPTExport, ClaudeCodeSessions]
+SOURCES: list[type[Source]] = [ClaudeExport, ChatGPTExport, Inbox, ClaudeCodeSessions]
 BY_NAME = {s.name: s for s in SOURCES}
 
 

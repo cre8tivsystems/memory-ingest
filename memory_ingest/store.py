@@ -6,7 +6,9 @@ Candidate status flow:  pending -> approved -> loaded
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import secrets
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -74,6 +76,8 @@ CREATE TABLE IF NOT EXISTS experiment_results (
     variant_id INTEGER NOT NULL REFERENCES variants(id) ON DELETE CASCADE,
     conversation_id TEXT NOT NULL,
     conversation_key TEXT NOT NULL,
+    conversation_ref TEXT,
+    message_hashes TEXT,
     title TEXT,
     date TEXT,
     chars INTEGER,
@@ -84,6 +88,25 @@ CREATE TABLE IF NOT EXISTS experiment_results (
     completion_tokens INTEGER,
     created_at TEXT NOT NULL,
     UNIQUE (variant_id, conversation_id)
+);
+CREATE TABLE IF NOT EXISTS progress (
+    conversation TEXT PRIMARY KEY,   -- source:id
+    messages INTEGER NOT NULL,       -- how many messages have been extracted
+    hashes TEXT NOT NULL,            -- JSON list: a short hash of each of them, to notice edits
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS devices (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    token_hash TEXT NOT NULL UNIQUE,  -- sha256 of the token; the token itself is shown once
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT,
+    uploads INTEGER NOT NULL DEFAULT 0,
+    revoked_at TEXT
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,            -- "section.name", e.g. "llm.base_url"
@@ -113,7 +136,12 @@ class Store:
         if "settings" not in cols:
             # The settings in effect when a comparison was created (see compare.snapshot).
             self.db.execute("ALTER TABLE variants ADD COLUMN settings TEXT")
-            self.db.commit()
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(experiment_results)")}
+        if "conversation_ref" not in cols:
+            # So that adopting a comparison's results records which messages they cover.
+            self.db.execute("ALTER TABLE experiment_results ADD COLUMN conversation_ref TEXT")
+            self.db.execute("ALTER TABLE experiment_results ADD COLUMN message_hashes TEXT")
+        self.db.commit()
 
     def close(self) -> None:
         self.db.close()
@@ -144,6 +172,30 @@ class Store:
             "candidates=excluded.candidates, error=excluded.error, processed_at=excluded.processed_at",
             (key, run_id, title, status, candidates, error[:1000], now()))
         self.db.commit()
+
+    def done_hashes(self, ref: str) -> list[str] | None:
+        """Hashes of the messages of conversation `ref` that have been extracted, in order."""
+        row = self.db.execute("SELECT hashes FROM progress WHERE conversation=?", (ref,)).fetchone()
+        return json.loads(row["hashes"]) if row else None
+
+    def messages_done(self, ref: str) -> int | None:
+        row = self.db.execute("SELECT messages FROM progress WHERE conversation=?", (ref,)).fetchone()
+        return row["messages"] if row else None
+
+    def set_done(self, ref: str, hashes: list[str]) -> None:
+        self.db.execute("INSERT INTO progress (conversation, messages, hashes, updated_at) VALUES (?,?,?,?) "
+                        "ON CONFLICT(conversation) DO UPDATE SET messages=excluded.messages, "
+                        "hashes=excluded.hashes, updated_at=excluded.updated_at",
+                        (ref, len(hashes), json.dumps(hashes), now()))
+        self.db.commit()
+
+    def last_done_version(self, ref: str) -> str | None:
+        """The updated_at of the newest processed version of a conversation, from its keys."""
+        prefix = ref + ":"
+        row = self.db.execute(
+            "SELECT key FROM processed WHERE status='done' AND substr(key, 1, ?)=? ORDER BY key DESC LIMIT 1",
+            (len(prefix), prefix)).fetchone()
+        return row["key"][len(prefix):] if row else None
 
     def errors(self) -> list[sqlite3.Row]:
         return self.db.execute("SELECT * FROM processed WHERE status='error' ORDER BY processed_at").fetchall()
@@ -253,6 +305,57 @@ class Store:
             else:
                 self.db.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
                                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, json.dumps(v)))
+        self.db.commit()
+
+    # ------------------------------------------------------------------ devices (upload tokens)
+
+    @staticmethod
+    def _token_hash(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def create_device(self, name: str) -> str:
+        """Register a device and return its new upload token (stored only as a hash)."""
+        name = name.strip()
+        if not name or len(name) > 60:
+            raise ValueError("give the device a name of up to 60 characters")
+        if self.db.execute("SELECT 1 FROM devices WHERE name=? AND revoked_at IS NULL", (name,)).fetchone():
+            raise ValueError(f"a device named {name!r} already exists")
+        self.db.execute("DELETE FROM devices WHERE name=? AND revoked_at IS NOT NULL", (name,))
+        token = "mi_" + secrets.token_urlsafe(32)
+        self.db.execute("INSERT INTO devices (name, token_hash, created_at) VALUES (?,?,?)",
+                        (name, self._token_hash(token), now()))
+        self.db.commit()
+        return token
+
+    def devices(self) -> list[sqlite3.Row]:
+        return self.db.execute("SELECT id, name, created_at, last_seen_at, uploads, revoked_at FROM devices "
+                               "ORDER BY revoked_at IS NOT NULL, name").fetchall()
+
+    def revoke_device(self, device_id: int) -> bool:
+        n = self.db.execute("UPDATE devices SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
+                            (now(), device_id)).rowcount
+        self.db.commit()
+        return n == 1
+
+    def device_for_token(self, token: str) -> sqlite3.Row | None:
+        if not token:
+            return None
+        return self.db.execute("SELECT * FROM devices WHERE token_hash=? AND revoked_at IS NULL",
+                               (self._token_hash(token),)).fetchone()
+
+    def device_seen(self, device_id: int, uploads: int) -> None:
+        self.db.execute("UPDATE devices SET last_seen_at=?, uploads=uploads+? WHERE id=?", (now(), uploads, device_id))
+        self.db.commit()
+
+    # ------------------------------------------------------------------ small internal values
+
+    def get_meta(self, key: str) -> str | None:
+        row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.db.execute("INSERT INTO meta (key, value) VALUES (?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
         self.db.commit()
 
     def counts(self) -> dict[str, int]:

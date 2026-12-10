@@ -5,9 +5,11 @@ from ..models import Conversation
 
 
 def transcript(conv: Conversation, user_label: str = "User") -> str:
-    return "\n\n".join(
-        f"[{user_label if m.role == 'user' else 'Assistant'}] {m.text}" for m in conv.messages
-    )
+    lines = []
+    for i, m in enumerate(conv.messages):
+        who = user_label if m.role == "user" else "Assistant"
+        lines.append(f"[{who}, earlier] {m.text}" if i < conv.context else f"[{who}] {m.text}")
+    return "\n\n".join(lines)
 
 
 def model_inputs(conv: Conversation, chunk_chars: int = 48_000, overlap_chars: int = 4_000,
@@ -26,6 +28,10 @@ def model_inputs(conv: Conversation, chunk_chars: int = 48_000, overlap_chars: i
               f"Source: {conv.source}"]
     if conv.summary:
         header.append("Summary written at the time:\n" + conv.summary)
+    if conv.context:
+        header.append("This conversation continued after it was last processed. Messages marked "
+                      "\"earlier\" were already processed and are shown only for context: extract "
+                      "nothing from them, only from the messages after them.")
     head = "\n".join(header)
     if len(chunks) == 1:
         return [f"{head}\n\nTranscript:\n{chunks[0]}"]

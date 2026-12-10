@@ -245,8 +245,38 @@
             <button type="button" class="link" id="prompt-default">Start from the built-in prompt</button></span>
         </label>
       </div>
+      <div class="card">
+        <h2>Schedule</h2>
+        <p class="muted small">Once a day, extract memories from sessions your devices have sent. Results wait in
+          Review; nothing is loaded without you.</p>
+        <div class="grid">
+          <label class="check"><input name="schedule.enabled" type="checkbox"> Run daily</label>
+          <label>At (local time) <input name="schedule.time" type="time"></label>
+          <label>Skip sessions active in the last (minutes) <input name="schedule.quiet_minutes" type="number" min="0" max="10080">
+            <span class="hint">They may still be in progress; the next run picks them up.</span></label>
+        </div>
+        <p class="muted small" id="schedule-status" aria-live="polite"></p>
+      </div>
       <div class="row sticky-actions"><button type="submit">Save settings</button><span id="settings-saved" class="muted small" aria-live="polite"></span></div>
     </form>
+
+    <div class="card" id="devices-card">
+      <h2>Devices</h2>
+      <p class="muted small">Computers that send their Claude Code sessions here with <code>memory-ingest push</code>.
+        A device token can only upload sessions: it cannot open this interface or read memories.</p>
+      <table class="plain"><thead><tr><th>Device</th><th>Added</th><th>Last upload</th><th>Sessions received</th><th></th></tr></thead>
+        <tbody id="devices"></tbody></table>
+      <form class="row" id="device-form" autocomplete="off">
+        <label class="grow">New device name <input name="name" placeholder="e.g. laptop, work-desktop" maxlength="60"></label>
+        <button type="submit" class="secondary">Add device</button>
+      </form>
+      <div id="device-token" class="token-box" hidden>
+        <p><strong>Token for <span id="device-token-name"></span></strong>. Copy it now: it is not shown again.</p>
+        <div class="row"><input id="device-token-value" readonly class="grow mono"><button type="button" class="small" id="device-token-copy">Copy</button></div>
+        <p class="muted small">On that computer:</p>
+        <pre class="mono" id="device-token-setup"></pre>
+      </div>
+    </div>
   </section>
 
   <!-- ============================================================ HISTORY -->
