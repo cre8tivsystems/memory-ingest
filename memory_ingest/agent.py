@@ -107,15 +107,14 @@ def _toml_str(v: str) -> str:
 
 
 def save_config(cfg: AgentConfig, home: Path | None = None) -> Path:
-    p = config_path(home)
-    p.parent.mkdir(parents=True, exist_ok=True)
+    p = config_path(home)  # its folder is created private by _write_private
+    excluded = ", ".join(_toml_str(x) for x in cfg.exclude_projects)
     lines = [
         "# memory-ingest push agent. Written by `memory-ingest agent setup`; safe to edit.",
         f"url = {_toml_str(cfg.url)}",
         f"token = {_toml_str(cfg.token)}",
         f"projects_dir = {_toml_str(cfg.projects_dir)}   # empty: ~/.claude/projects",
-        "exclude_projects = [" + ", ".join(_toml_str(x) for x in cfg.exclude_projects) + "]"
-        "   # project folder names never to send",
+        f"exclude_projects = [{excluded}]   # project folder names never to send",
         "",
         "[headers]   # extra HTTP headers, e.g. CF-Access-Client-Id / CF-Access-Client-Secret",
         *(f"{_toml_str(k)} = {_toml_str(v)}" for k, v in cfg.headers.items()),
