@@ -193,10 +193,13 @@ def delete_experiment(store: Store, exp_id: int) -> bool:
     return n == 1
 
 
-def rate(store: Store, result_id: int, index: int, rating: str | None) -> dict:
+def rate(store: Store, result_id: int, index: int, rating: str | None, exp_id: int | None = None) -> dict:
+    """Mark one memory keep or drop. With `exp_id`, the result must belong to that comparison."""
     if rating not in (None, "keep", "drop"):
         raise ValueError("rating must be keep, drop or null")
-    row = store.db.execute("SELECT memories FROM experiment_results WHERE id=?", (result_id,)).fetchone()
+    row = store.db.execute(
+        "SELECT r.memories FROM experiment_results r JOIN variants v ON r.variant_id = v.id "
+        "WHERE r.id=? AND (? IS NULL OR v.experiment_id=?)", (result_id, exp_id, exp_id)).fetchone()
     if not row:
         raise KeyError(result_id)
     mems = json.loads(row["memories"])
@@ -294,7 +297,8 @@ def run_experiment(base: Settings, store: Store, exp_id: int, source: Source, *,
     if not exp:
         raise KeyError(exp_id)
     sample_ids = json.loads(exp["sample"])
-    convs = {c.id: c for c in source.conversations() if c.id in set(sample_ids)}
+    wanted = set(sample_ids)  # built once: an export can hold thousands of conversations
+    convs = {c.id: c for c in source.conversations() if c.id in wanted}
     missing = [cid for cid in sample_ids if cid not in convs]
     variants = get_variants(store, exp_id, redact=False)
 

@@ -529,3 +529,30 @@ def test_adopt_reports_settings_that_would_break(env):
     r = c.post(f"/api/experiments/{exp_id}/variants/{vid}/adopt", headers=H, json={"settings": True})
     assert r.status_code == 400 and "overlap" in r.json()["detail"]
     assert c.get("/api/settings").json()["settings"]["extraction.overlap_chars"]["value"] == 1000
+
+
+def test_ratings_are_scoped_to_their_comparison(env):
+    app = create_app(
+        llm_factory=per_model_factory({"a": {"Choosing a NAS": [{"content": "Alex bought a NAS for backups."}]}})
+    )
+    c = TestClient(app, base_url="http://localhost:8765")
+    variants = [{"label": "A", "overrides": {"llm.model": "a"}}, {"label": "B", "overrides": {"llm.model": "b"}}]
+    first = c.post("/api/experiments", headers=H, json={"path": "claude-2026", "min_chars": 0, "variants": variants})
+    wait(app)
+    second = c.post("/api/experiments", headers=H, json={"path": "claude-2026", "min_chars": 0, "variants": variants})
+    wait(app)
+    one, two = first.json()["id"], second.json()["id"]
+    exp = c.get(f"/api/experiments/{one}").json()
+    nas = next(x for x in exp["conversations"] if x["title"] == "Choosing a NAS")
+    rid = nas["results"][str(exp["variants"][0]["id"])]["id"]
+    # Under the other comparison's URL the result does not exist...
+    r = c.patch(f"/api/experiments/{two}/results/{rid}", headers=H, json={"index": 0, "rating": "keep"})
+    assert r.status_code == 404
+    unchanged = c.get(f"/api/experiments/{one}").json()
+    mem = next(x for x in unchanged["conversations"] if x["title"] == "Choosing a NAS")["results"][
+        str(exp["variants"][0]["id"])
+    ]["memories"][0]
+    assert "rating" not in mem
+    # ...and under its own it does.
+    r = c.patch(f"/api/experiments/{one}/results/{rid}", headers=H, json={"index": 0, "rating": "keep"})
+    assert r.status_code == 200 and r.json()["rating"] == "keep"

@@ -489,7 +489,7 @@ def create_app(config_path: str | None = None, *,
     def rate_memory(exp_id: int, result_id: int, body: dict = Body(...)):
         st = store()
         try:
-            return cmp.rate(st, result_id, int(body.get("index", -1)), body.get("rating"))
+            return cmp.rate(st, result_id, int(body.get("index", -1)), body.get("rating"), exp_id=exp_id)
         except (KeyError, IndexError):
             raise HTTPException(404, "no such memory") from None
         except ValueError as e:
