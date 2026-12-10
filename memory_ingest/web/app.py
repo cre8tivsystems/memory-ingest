@@ -19,6 +19,7 @@ import binascii
 import json
 import os
 import secrets
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -27,12 +28,22 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
-from ..config import EDITABLE, SECRETS, Settings, effective_settings, env_locked, get_value, load_settings
+from .. import compare as cmp
+from ..config import (
+    EDITABLE,
+    SECRETS,
+    Settings,
+    effective_settings,
+    env_locked,
+    get_value,
+    load_settings,
+    settings_problem,
+)
 from ..destinations import DESTINATIONS, Destination, open_destination
 from ..jobs import run_extract, run_load
 from ..llm import LLMClient
 from ..models import MEMORY_TYPES
-from ..pipeline import DEFAULT_PROMPT, build_prompt, model_inputs
+from ..pipeline import DEFAULT_PROMPT, model_inputs
 from ..sources import BY_NAME, open_source
 from ..store import STATUSES, Store
 from .runner import JobRunner
@@ -69,6 +80,9 @@ def create_app(config_path: str | None = None, *,
         allowed_hosts = [h.strip() for h in extra.split(",") if h.strip()]
     hosts = {h.lower() for h in [*LOCAL_HOSTS, *allowed_hosts]}
     runner = JobRunner()
+    # Held while starting an extraction and while adopting comparison results, so the two
+    # can never both decide that the same conversation still needs memories.
+    queue_lock = threading.Lock()
 
     def make_llm(s: Settings) -> LLMClient:
         e = s.llm
@@ -148,7 +162,8 @@ def create_app(config_path: str | None = None, *,
         return {"version": __version__, "statuses": STATUSES, "memory_types": MEMORY_TYPES,
                 "sources": {k: v.description for k, v in BY_NAME.items()},
                 "destinations": {k: v.description for k, v in DESTINATIONS.items()},
-                "default_prompt": DEFAULT_PROMPT, "auth": bool(token)}
+                "default_prompt": DEFAULT_PROMPT, "auth": bool(token),
+                "strategies": cmp.STRATEGIES, "variant_keys": cmp.VARIANT_KEYS}
 
     # -------------------------------------------------------------- settings
 
@@ -181,7 +196,7 @@ def create_app(config_path: str | None = None, *,
         st = store()
         try:
             merged = {**st.saved_settings(), **{k: v for k, v in clean.items() if v is not None}}
-            problem = _settings_problem(effective_settings(config_path, merged))
+            problem = settings_problem(effective_settings(config_path, merged))
             if problem:
                 raise HTTPException(400, problem)
             st.save_settings(clean)
@@ -277,10 +292,11 @@ def create_app(config_path: str | None = None, *,
                 st.close()
 
         label = f"{'Sample' if limit else 'Full'} extraction from {path.name or path}"
-        try:
-            return {"job": runner.start("extract", label, job)}
-        except RuntimeError as e:
-            raise HTTPException(409, str(e)) from None
+        with queue_lock:
+            try:
+                return {"job": runner.start("extract", label, job)}
+            except RuntimeError as e:
+                raise HTTPException(409, str(e)) from None
 
     @app.post("/api/jobs/load")
     def start_load(body: dict = Body(default={})):
@@ -382,6 +398,138 @@ def create_app(config_path: str | None = None, *,
         finally:
             st.close()
 
+    # -------------------------------------------------------------- comparisons
+
+    @app.get("/api/experiments")
+    def experiments():
+        st = store()
+        try:
+            return {"items": cmp.list_experiments(st), "strategies": cmp.STRATEGIES}
+        finally:
+            st.close()
+
+    def start_comparison(exp_id: int, s: Settings, src, label: str):
+        def job(progress, should_stop):
+            st = Store(base.db)
+            try:
+                cmp.run_experiment(s, st, exp_id, src, llm_factory=llm_factory,
+                                   progress=progress, should_stop=should_stop)
+            finally:
+                st.close()
+        try:
+            return runner.start("compare", label, job, experiment_id=exp_id)
+        except RuntimeError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.post("/api/experiments")
+    def create_experiment(body: dict = Body(...)):
+        s = settings()
+        if runner.busy:
+            raise HTTPException(409, f"a {runner.job['kind']} job is already running")
+        try:
+            src = open_source(inside_root(s, body.get("path") or "."), body.get("source_type") or "auto",
+                              root=import_root(s))
+            size = int(body.get("sample_size") or 5)
+            if not 1 <= size <= 200:
+                raise ValueError("sample size must be between 1 and 200")
+            params = {"strategy": body.get("strategy") or "spread", "size": size,
+                      "min_chars": int(body.get("min_chars") if body.get("min_chars") is not None else 1000),
+                      "seed": int(body.get("seed") or 0)}
+            sample = cmp.choose_sample(list(src.conversations()), size, params["strategy"],
+                                       min_chars=params["min_chars"], seed=params["seed"])
+            variants = body.get("variants") or []
+            for v in variants:  # each variant must still produce settings extraction can run with
+                problem = settings_problem(cmp.apply_overrides(s, cmp.clean_overrides(v.get("overrides") or {})))
+                if problem:
+                    raise ValueError(f"variant {v.get('label') or '?'}: {problem}")
+            st = store()
+            try:
+                exp_id = cmp.create_experiment(st, body.get("name") or "", src, sample, variants, params, base=s)
+            finally:
+                st.close()
+        except (ValueError, FileNotFoundError) as e:
+            raise HTTPException(400, str(e)) from None
+        job = start_comparison(exp_id, s, src, f"Comparison #{exp_id}")
+        return {"id": exp_id, "job": job}
+
+    @app.get("/api/experiments/{exp_id}")
+    def experiment(exp_id: int):
+        st = store()
+        try:
+            exp = cmp.get_experiment(st, exp_id)
+        finally:
+            st.close()
+        if not exp:
+            raise HTTPException(404, "no such comparison")
+        exp["running"] = runner.running("compare", experiment_id=exp_id)
+        return exp
+
+    @app.post("/api/experiments/{exp_id}/run")
+    def rerun_experiment(exp_id: int):
+        """Resume a stopped comparison and retry results that failed."""
+        s = settings()
+        st = store()
+        try:
+            exp = cmp.get_experiment(st, exp_id)
+        finally:
+            st.close()
+        if not exp:
+            raise HTTPException(404, "no such comparison")
+        try:
+            rel = Path(exp["source_path"]).resolve().relative_to(import_root(s))
+        except ValueError:
+            raise HTTPException(400, "this comparison's export is no longer inside the import folder") from None
+        try:
+            src = open_source(inside_root(s, str(rel)), exp["source_type"], root=import_root(s))
+        except (ValueError, FileNotFoundError) as e:
+            raise HTTPException(400, str(e)) from None
+        return {"job": start_comparison(exp_id, s, src, f"Comparison #{exp_id}")}
+
+    @app.patch("/api/experiments/{exp_id}/results/{result_id}")
+    def rate_memory(exp_id: int, result_id: int, body: dict = Body(...)):
+        st = store()
+        try:
+            return cmp.rate(st, result_id, int(body.get("index", -1)), body.get("rating"), exp_id=exp_id)
+        except (KeyError, IndexError):
+            raise HTTPException(404, "no such memory") from None
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        finally:
+            st.close()
+
+    @app.post("/api/experiments/{exp_id}/variants/{variant_id}/adopt")
+    def adopt_variant(exp_id: int, variant_id: int, body: dict = Body(default={})):
+        if runner.running("compare", experiment_id=exp_id):
+            raise HTTPException(409, "wait for this comparison to finish or stop it first")
+        refuse_during_load()
+        with queue_lock:
+            if body.get("results") and runner.running("extract"):
+                raise HTTPException(409, "an extraction is running; adopt these results when it finishes or "
+                                         "is stopped, so the same conversations are not queued twice")
+            current = settings()
+            st = store()
+            try:
+                return cmp.adopt(st, exp_id, variant_id, settings=bool(body.get("settings", True)),
+                                 results=bool(body.get("results")), locked=env_locked(), current=current)
+            except KeyError:
+                raise HTTPException(404, "no such variant") from None
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from None
+            finally:
+                st.close()
+
+    @app.delete("/api/experiments/{exp_id}")
+    def delete_experiment(exp_id: int):
+        if runner.running("compare", experiment_id=exp_id):
+            raise HTTPException(409, "stop this comparison before deleting it")
+        st = store()
+        try:
+            if not cmp.delete_experiment(st, exp_id):
+                raise HTTPException(404, "no such comparison")
+            return {"deleted": exp_id}
+        finally:
+            st.close()
+
     @app.get("/api/errors")
     def errors():
         st = store()
@@ -412,29 +560,6 @@ def create_app(config_path: str | None = None, *,
         return FileResponse(STATIC / "index.html")
 
     return app
-
-
-def _settings_problem(s: Settings) -> str | None:
-    x = s.extraction
-    if x.chunk_chars < 2000:
-        return "Chunk size must be at least 2000 characters"
-    if not 0 <= x.overlap_chars < x.chunk_chars:
-        return (f"Chunk overlap ({x.overlap_chars}) must be smaller than the chunk size "
-                f"({x.chunk_chars})")
-    if x.max_memories < 1:
-        return "Most memories per model call must be at least 1"
-    if not 0 <= s.llm.temperature <= 2:
-        return "Temperature must be between 0 and 2"
-    if s.llm.max_tokens < 256 or s.llm.timeout < 1:
-        return "Max output tokens must be at least 256 and the timeout at least 1 second"
-    if not 0 <= s.destination.dedupe_threshold <= 1:
-        return "Duplicate threshold must be between 0 and 1"
-    if x.prompt.strip():
-        try:
-            build_prompt(x.subject, x.max_memories, prompt=x.prompt)
-        except ValueError as e:
-            return str(e)
-    return None
 
 
 def _safe_detect(cls, path: Path) -> bool:

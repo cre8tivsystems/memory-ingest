@@ -8,6 +8,7 @@
   memory-ingest reject IDS...              reject candidates
   memory-ingest load [--dry-run]           write approved candidates to the memory store
   memory-ingest errors                     conversations that failed and will be retried
+  memory-ingest compare PATH --variant ... compare models or prompts on a sample of conversations
   memory-ingest serve                      start the web interface (pip install "memory-ingest[web]")
 """
 from __future__ import annotations
@@ -174,6 +175,67 @@ def cmd_errors(s: Settings, args) -> int:
     return 0
 
 
+def cmd_compare(s: Settings, args) -> int:
+    from . import compare as cmp
+    from .jobs import _default_llm
+
+    store = _store(s)
+    try:
+        if args.list:
+            for e in cmp.list_experiments(store):
+                print(f"{e['id']:>4}  {e['created_at'][:16]}  {e['n_results']}/{e['expected']}  {e['name']}")
+            return 0
+        if args.resume or args.show:
+            exp_id = args.resume or args.show
+            exp = cmp.get_experiment(store, exp_id)
+            if not exp:
+                print(f"no comparison {exp_id}", file=sys.stderr)
+                return 1
+            # --show works from saved results alone, even after the export is moved or deleted.
+            source = open_source(exp["source_path"], exp["source_type"]) if args.resume else None
+        else:
+            if not args.path or len(args.variant or []) < 2:
+                print("give an export PATH and at least two --variant options (or --resume/--show/--list)",
+                      file=sys.stderr)
+                return 2
+            source = open_source(args.path, args.source_type)
+            variants = [cmp.parse_variant(v) for v in args.variant]
+            sample = cmp.choose_sample(list(source.conversations()), args.sample, args.strategy,
+                                       min_chars=args.min_chars, seed=args.seed)
+            exp_id = cmp.create_experiment(store, args.name or "", source, sample, variants,
+                                           {"strategy": args.strategy, "size": args.sample,
+                                            "min_chars": args.min_chars, "seed": args.seed}, base=s)
+            print(f"comparison {exp_id}: {len(sample)} conversations, {len(variants)} variants")
+        if not args.show:
+            def progress(ev):
+                if ev["event"] == "variant":
+                    print(f"variant {ev['label']}" + (f" ({ev['model']})" if ev.get("model") else ""))
+                elif ev["event"] == "variant_failed":
+                    print(f"variant {ev['label']} could not start: {ev['error']}", file=sys.stderr)
+                elif ev["event"] == "compare_result":
+                    status = (f"FAILED: {ev['error']}" if ev["error"]
+                              else f"{ev['candidates']:2d} memories {ev['seconds']:6.1f}s")
+                    print(f"  [{ev['index']}/{ev['todo']}] {status}  {ev['title'] or '(untitled)'}")
+            cmp.run_experiment(s, store, exp_id, source, llm_factory=_default_llm, progress=progress)
+        exp = cmp.get_experiment(store, exp_id)
+    except (ValueError, FileNotFoundError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    finally:
+        store.close()
+    print()
+    print(f"{'variant':<14}{'memories':>9}{'per conv':>9}{'only here':>10}{'avg chars':>10}{'seconds':>9}{'failed':>8}")
+    for r in exp["summary"]:
+        print(f"{r['label'][:13]:<14}{r['memories']:>9}{r['per_conversation'] or '-':>9}{r['unique']:>10}"
+              f"{r['avg_chars'] or '-':>10}{r['seconds'] or '-':>9}{r['failed']:>8}")
+    if args.report:
+        with open(args.report, "w", encoding="utf-8") as f:
+            f.write(cmp.markdown_report(exp))
+        print(f"\nside-by-side report written to {args.report}")
+    print(f"\nopen it in the web interface under Compare, or: memory-ingest compare --show {exp_id} --report r.md")
+    return 0
+
+
 def cmd_serve(s: Settings, args) -> int:
     try:
         import uvicorn
@@ -259,6 +321,26 @@ def build_parser() -> argparse.ArgumentParser:
     ld.set_defaults(func=cmd_load)
 
     sub.add_parser("errors", help="list conversations that failed").set_defaults(func=cmd_errors)
+
+    cp = sub.add_parser("compare", help="compare models or prompts on a sample of conversations",
+                        description="Run variants over the same conversations. A variant is comma-separated "
+                                    "settings: label=, model=, base_url=, temperature=, max_memories=, "
+                                    "prompt_file=, api_key_env= (the NAME of an environment variable).",
+                        epilog="example: memory-ingest compare ~/exports/claude --sample 5 "
+                               "--variant label=qwen,model=qwen3-32b --variant label=gemma,model=gemma-3-27b")
+    cp.add_argument("path", nargs="?", help="export to sample from")
+    cp.add_argument("--variant", action="append", help="one variant; repeat for each (at least two)")
+    cp.add_argument("--sample", type=int, default=5, help="number of conversations (default 5)")
+    cp.add_argument("--strategy", default="spread", choices=["spread", "random", "recent", "longest"])
+    cp.add_argument("--min-chars", type=int, default=1000, help="skip shorter conversations (default 1000)")
+    cp.add_argument("--seed", type=int, default=0, help="for --strategy random")
+    cp.add_argument("--source-type", default="auto", choices=["auto", *BY_NAME])
+    cp.add_argument("--name")
+    cp.add_argument("--report", help="write a side-by-side Markdown report to this file")
+    cp.add_argument("--resume", type=int, metavar="ID", help="finish a stopped comparison and retry failures")
+    cp.add_argument("--show", type=int, metavar="ID", help="print a finished comparison's summary")
+    cp.add_argument("--list", action="store_true", help="list comparisons")
+    cp.set_defaults(func=cmd_compare)
 
     sv = sub.add_parser("serve", help="start the web interface")
     sv.add_argument("--host", default="127.0.0.1", help="default 127.0.0.1 (this machine only)")

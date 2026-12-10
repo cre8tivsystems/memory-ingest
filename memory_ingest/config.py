@@ -159,3 +159,29 @@ def effective_settings(config_path: str | None, saved: dict[str, object]) -> Set
         if k in EDITABLE and k not in locked:
             set_value(s, k, v)
     return s
+
+
+def settings_problem(s: Settings) -> str | None:
+    """Why these settings would make extraction fail, or None if they are usable."""
+    from .pipeline.prompts import build_prompt  # here to avoid an import cycle
+
+    x = s.extraction
+    if x.chunk_chars < 2000:
+        return "Chunk size must be at least 2000 characters"
+    if not 0 <= x.overlap_chars < x.chunk_chars:
+        return (f"Chunk overlap ({x.overlap_chars}) must be smaller than the chunk size "
+                f"({x.chunk_chars})")
+    if x.max_memories < 1:
+        return "Most memories per model call must be at least 1"
+    if not 0 <= s.llm.temperature <= 2:
+        return "Temperature must be between 0 and 2"
+    if s.llm.max_tokens < 256 or s.llm.timeout < 1:
+        return "Max output tokens must be at least 256 and the timeout at least 1 second"
+    if not 0 <= s.destination.dedupe_threshold <= 1:
+        return "Duplicate threshold must be between 0 and 1"
+    if x.prompt.strip():
+        try:
+            build_prompt(x.subject, x.max_memories, prompt=x.prompt)
+        except ValueError as e:
+            return str(e)
+    return None

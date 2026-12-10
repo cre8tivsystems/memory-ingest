@@ -23,6 +23,8 @@ class LLMClient:
         self.max_tokens = max_tokens
         self.timeout = timeout
         self.json_mode = json_mode
+        self.prompt_tokens = 0       # running totals from the server's usage reports
+        self.completion_tokens = 0
         self.model = model or self.models()[0]
 
     def models(self) -> list[str]:
@@ -48,6 +50,9 @@ class LLMClient:
                 self.json_mode = False  # this server does not accept response_format
                 return self.chat(system, user)
             raise
+        usage = reply.get("usage") or {}
+        self.prompt_tokens += int(usage.get("prompt_tokens") or 0)
+        self.completion_tokens += int(usage.get("completion_tokens") or 0)
         try:
             return reply["choices"][0]["message"].get("content") or ""
         except (KeyError, IndexError, TypeError) as e:

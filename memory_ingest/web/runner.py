@@ -22,6 +22,17 @@ def describe(ev: dict) -> str | None:
     e = ev.get("event")
     if e == "notes":
         return f"Saved memories from the export: {ev['added']} new candidates" if ev["added"] else None
+    if e == "variant":
+        return f"Variant {ev['label']}" + (f": {ev['model']}" if ev.get("model") else "")
+    if e == "variant_failed":
+        return f"FAILED variant {ev['label']} could not start: {ev['error']}"
+    if e == "compare_result":
+        if ev.get("error"):
+            return f"FAILED {ev['label']} · {ev['title'] or '(untitled)'}: {ev['error']}"
+        return f"{ev['label']} · {ev['candidates']} memories in {ev['seconds']}s: {ev['title'] or '(untitled)'}"
+    if e == "start" and "variants" in ev:
+        msg = f"{ev['todo']} model runs across {ev['variants']} variants"
+        return msg + (f" ({ev['missing']} sampled conversations are no longer in the export)" if ev["missing"] else "")
     if e == "start" and "total" in ev:
         msg = f"{ev['total']} conversations in the export, {ev['todo']} to process"
         return msg + (f" with {ev['model']}" if ev.get("model") and ev["todo"] else "")
@@ -34,6 +45,8 @@ def describe(ev: dict) -> str | None:
         return f"FAILED {ev['title'] or '(untitled)'}: {ev['error']} (retried next run)"
     if e == "failed":
         return f"FAILED candidate {ev['id']}: {ev['error']}"
+    if e == "already_done":
+        return f"Skipped {ev['title'] or '(untitled)'}: already processed elsewhere"
     if e == "skipped":
         return f"Skipped candidate {ev['id']}: no longer approved"
     if e == "changed":
