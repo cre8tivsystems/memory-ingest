@@ -114,8 +114,10 @@ class ClaudeExport(Source):
             )
 
     def _cloud_sessions(self) -> Iterator[Conversation]:
-        """Cloud session transcripts. Tool calls and results are skipped, as for local sessions."""
-        sessions: dict[str, list[Message]] = {}
+        """Cloud session transcripts. Tool calls and results are skipped, as for local sessions.
+        A long item is exported in parts (part 2 of 3, ...): the parts are joined first, then
+        the whole message is checked for being empty or boilerplate."""
+        items: dict[str, list[list]] = {}  # session -> [role, text, created_at] per item
         for e in sorted(self._cloud("channel_session_transcripts.json"),
                         key=lambda e: (e.get("created_at") or "", e.get("part") or 0)):
             role = e.get("role")
@@ -123,22 +125,19 @@ class ClaudeExport(Source):
                 continue
             text = "\n".join(b.get("text", "") for b in e.get("content") or []
                              if isinstance(b, dict) and b.get("type") == "text")
-            if not text.strip() or text.lstrip().startswith(_CLOUD_NOISE):
-                continue  # parts are joined as they are, so a space at a split survives
-            msgs = sessions.setdefault(e.get("session_id") or "", [])
-            if (e.get("part") or 1) > 1 and msgs and msgs[-1].role == role:
-                msgs[-1] = Message(role, msgs[-1].text + text, msgs[-1].created_at)  # a long item split in parts
+            msgs = items.setdefault(e.get("session_id") or "", [])
+            if (e.get("part") or 1) > 1 and msgs and msgs[-1][0] == role:
+                msgs[-1][1] += text  # a continuation, even one that is only a space
             else:
-                msgs.append(Message(role, text, e.get("created_at") or ""))
-        for sid, msgs in sessions.items():
-            msgs = [Message(m.role, m.text.strip(), m.created_at) for m in msgs]
+                msgs.append([role, text, e.get("created_at") or ""])
+        for sid, raw in items.items():
+            msgs = [Message(role, text.strip(), ts) for role, text, ts in raw
+                    if text.strip() and not text.lstrip().startswith(_CLOUD_NOISE)]
             if sid and any(m.role == "user" for m in msgs):
                 yield Conversation(
                     source="claude-code-cloud", id=f"session-{sid}", title="Claude Code cloud session",
                     created_at=msgs[0].created_at, updated_at=msgs[-1].created_at, messages=msgs,
                 )
-
-    # ------------------------------------------------------------------ saved memory
 
     def notes(self) -> Iterator[Note]:
         for note in self._all_notes():

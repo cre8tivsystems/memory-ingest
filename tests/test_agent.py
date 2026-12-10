@@ -331,3 +331,106 @@ def test_the_real_hook_returns_at_once_and_the_push_runs_behind_it(world, tmp_pa
     assert len(queue.files()) == 1
     log = (world["home"] / "agent.log").read_text()
     assert "session ended (other): s1" in log and "2 queued" in log
+
+
+def fail_with(world, monkeypatch, status, times=1):
+    """Make the next `times` uploads fail with HTTP `status`."""
+    real = agent._request
+    left = {"n": times}
+
+    def flaky(cfg, method, path, body=None, headers=None, timeout=30):
+        if path.endswith("/conversations") and left["n"] > 0:
+            left["n"] -= 1
+            raise agent.ServerError(status, "simulated")
+        return real(cfg, method, path, body, headers, timeout)
+
+    monkeypatch.setattr(agent, "_request", flaky)
+
+
+def test_a_server_error_keeps_uploads_queued(world, monkeypatch):
+    cfg, home = world["cfg"], world["home"]
+    fail_with(world, monkeypatch, 503, times=2)  # the live upload, then the first flush
+    res = agent.push(cfg, home=home)
+    assert res.queued == 2 and "could not take uploads" in res.error
+    res = agent.push(cfg, home=home)
+    assert res.flushed == 0 and len(agent.Queue(home).files()) == 1  # still 503: kept, not dropped
+    res = agent.push(cfg, home=home)
+    assert res.flushed == 2 and agent.Queue(home).files() == []
+    assert inbox_ids(world) == ["s1", "s2"]
+
+
+def test_a_queued_upload_refused_for_good_is_rebuilt_from_the_files(world, monkeypatch):
+    cfg, home = world["cfg"], world["home"]
+    world["server"]["up"] = False
+    agent.push(cfg, home=home)  # queued
+    world["server"]["up"] = True
+    fail_with(world, monkeypatch, 400)
+    res = agent.push(cfg, home=home)
+    assert agent.Queue(home).files() == [] and "sent again from the files" in (home / "agent.log").read_text()
+    assert res.sent == 2 and inbox_ids(world) == ["s1", "s2"]  # same push: sent again, not lost
+
+
+def test_a_new_server_gets_every_session(world, capsys):
+    cfg, home = world["cfg"], world["home"]
+    agent.push(cfg, home=home)
+    assert agent.push(cfg, home=home).sent == 0
+    shutil.rmtree(world["inbox"])  # as if it were another server
+    cfg.url = "http://other-server:8765"
+    res = agent.push(cfg, home=home)
+    assert res.sent == 2 and inbox_ids(world) == ["s1", "s2"]
+    assert "new server" in (home / "agent.log").read_text()
+
+
+def test_queued_sessions_follow_the_current_exclusions(world):
+    cfg, home = world["cfg"], world["home"]
+    world["server"]["up"] = False
+    agent.push(cfg, home=home)
+    world["server"]["up"] = True
+    cfg.exclude_projects = ["notes"]  # decided while offline
+    res = agent.push(cfg, home=home)
+    assert res.flushed == 1 and inbox_ids(world) == ["s1"]
+    assert "excluded projects" in (home / "agent.log").read_text()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+def test_agent_files_are_private(world):
+    cfg, home = world["cfg"], world["home"]
+    old = os.umask(0o022)
+    try:
+        agent.save_config(cfg)
+        world["server"]["up"] = False
+        agent.push(cfg, home=home)
+    finally:
+        os.umask(old)
+    assert (home.stat().st_mode & 0o777) == 0o700
+    files = [home / "agent.toml", home / "state.json", home / "agent.log", *agent.Queue(home).files()]
+    assert all((f.stat().st_mode & 0o777) == 0o600 for f in files), [oct(f.stat().st_mode) for f in files]
+    assert (home / "queue").stat().st_mode & 0o777 == 0o700
+    assert not list(home.rglob("*.tmp"))
+
+
+def test_the_lock_follows_its_owner(world):
+    import subprocess
+    import sys
+    import time
+
+    home = world["home"]
+    home.mkdir(parents=True, exist_ok=True)
+    dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
+    (home / "push.lock").write_text(f"{dead.stdout.strip()} abc")
+    assert agent.push(world["cfg"], home=home).sent == 2  # its owner is gone: taken over at once
+
+    first = agent.Lock(home)
+    assert first.acquire()
+    assert not agent.Lock(home).acquire()  # alive and fresh: respected
+    old = time.time() - agent.LOCK_STALE_SECONDS - 60
+    os.utime(home / "push.lock", (old, old))
+    first.heartbeat()  # a running push keeps it fresh
+    assert not agent.Lock(home).acquire()
+    os.utime(home / "push.lock", (old, old))  # alive but silent for too long: taken over
+    second = agent.Lock(home)
+    assert second.acquire()
+    first.release()  # the first push must not remove the second one's lock
+    assert (home / "push.lock").exists() and second.mine()
+    second.release()
+    assert not (home / "push.lock").exists()

@@ -23,6 +23,7 @@ import gzip
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -120,12 +121,30 @@ def save_config(cfg: AgentConfig, home: Path | None = None) -> Path:
         *(f"{_toml_str(k)} = {_toml_str(v)}" for k, v in cfg.headers.items()),
         "",
     ]
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text("\n".join(lines), encoding="utf-8")
-    if os.name == "posix":
-        os.chmod(tmp, 0o600)  # it holds the token
-    tmp.replace(p)
+    _write_private(p, "\n".join(lines).encode("utf-8"))  # it holds the token
     return p
+
+
+# --------------------------------------------------------------------------- private files
+
+def _private_dir(d: Path) -> None:
+    """The agent folder and its queue: this user only (on Windows, %APPDATA% already is)."""
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix":
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+
+
+def _write_private(p: Path, data: bytes) -> None:
+    """Write atomically, with the file readable by this user only from its first byte."""
+    _private_dir(p.parent)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, p)
 
 
 # --------------------------------------------------------------------------- state
@@ -138,10 +157,7 @@ def _load_json(p: Path, default):
 
 
 def _save_json(p: Path, data) -> None:
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-    tmp.replace(p)
+    _write_private(p, json.dumps(data, indent=1).encode("utf-8"))
 
 
 def fingerprint(conv: Conversation) -> str:
@@ -162,34 +178,91 @@ class Log:
         if self.echo and echo:
             self.echo(msg)
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             lines = self.path.read_text(encoding="utf-8").splitlines() if self.path.exists() else []
             lines.append(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {msg}")
-            self.path.write_text("\n".join(lines[-self.keep:]) + "\n", encoding="utf-8")
+            _write_private(self.path, ("\n".join(lines[-self.keep:]) + "\n").encode("utf-8"))
         except OSError:
             pass
 
 
+def _pid_alive(pid: int) -> bool | None:
+    """Whether a process is running; None if that cannot be told."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            k = ctypes.windll.kernel32
+            h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return k.GetLastError() == 5  # access denied: it exists
+            code = ctypes.c_ulong()
+            ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+            k.CloseHandle(h)
+            return bool(ok) and code.value == 259  # STILL_ACTIVE
+        os.kill(pid, 0)  # signal 0 only checks; (on Windows os.kill would end the process)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:  # noqa: BLE001
+        return None
+
+
 class Lock:
-    """One push at a time. A push that finds the lock taken asks the running one to scan again."""
+    """One push at a time. The running push refreshes the lock as it goes; another push takes
+    it over only if its owner has died, or has not refreshed it for LOCK_STALE_SECONDS. A push
+    that finds the lock taken asks the running one to scan again before it finishes."""
 
     def __init__(self, home: Path):
-        self.path, self.again = home / "push.lock", home / "push.again"
+        self.home, self.path, self.again = home, home / "push.lock", home / "push.again"
+        self.id = f"{os.getpid()} {secrets.token_hex(8)}"
         self.held = False
 
-    def acquire(self) -> bool:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+    def _content(self) -> str:
         try:
-            if self.path.exists() and time.time() - self.path.stat().st_mtime > LOCK_STALE_SECONDS:
-                self.path.unlink()  # left by a push that was killed
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            self.again.touch()
-            return False
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
-        self.held = True
-        return True
+            return self.path.read_text(encoding="utf-8")
+        except OSError:
+            return ""
+
+    def _stale(self) -> bool:
+        try:
+            pid = int(self._content().split()[0])
+        except (ValueError, IndexError):
+            pid = None
+        if pid is not None and _pid_alive(pid) is False:
+            return True
+        try:
+            return time.time() - self.path.stat().st_mtime > LOCK_STALE_SECONDS
+        except FileNotFoundError:
+            return True
+
+    def acquire(self) -> bool:
+        _private_dir(self.home)
+        for _ in range(2):
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                if self._stale():
+                    self.path.unlink(missing_ok=True)  # left by a push that died
+                    continue
+                break
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(self.id)
+            self.held = True
+            return True
+        self.again.touch()
+        return False
+
+    def mine(self) -> bool:
+        return self.held and self._content() == self.id
+
+    def heartbeat(self) -> None:
+        if self.mine():
+            try:
+                os.utime(self.path)
+            except OSError:
+                pass
 
     def take_again(self) -> bool:
         try:
@@ -199,9 +272,9 @@ class Lock:
             return False
 
     def release(self) -> None:
-        if self.held:
+        if self.mine():  # never remove a lock another push has taken over
             self.path.unlink(missing_ok=True)
-            self.held = False
+        self.held = False
 
 
 # --------------------------------------------------------------------------- talking to the server
@@ -323,13 +396,24 @@ class Queue:
         return sum(f.stat().st_size for f in self.files())
 
     def put(self, gz: bytes, log: Log) -> None:
-        self.dir.mkdir(parents=True, exist_ok=True)
-        name = f"{time.time_ns()}.json.gz"
-        (self.dir / name).write_bytes(gz)
+        _write_private(self.dir / f"{time.time_ns()}.json.gz", gz)  # conversation text: this user only
         files = self.files()
         while files and self.size() > QUEUE_LIMIT_BYTES:
             log(f"queue over {QUEUE_LIMIT_BYTES // 2**20} MB: dropping the oldest upload {files[0].name}")
             files.pop(0).unlink(missing_ok=True)
+
+
+def _transient(status: int) -> bool:
+    """Worth trying again later unchanged: the server is down, overloaded or restarting."""
+    return status >= 500 or status in (408, 425, 429)
+
+
+def _excluded(wire: dict, excluded: set[str]) -> bool:
+    return (wire.get("project") or "").lower() in excluded
+
+
+def _ref(wire: dict) -> str:
+    return f"{wire.get('source')}:{wire.get('id')}"
 
 
 def push(cfg: AgentConfig, *, home: Path | None = None, everything: bool = False, dry_run: bool = False,
@@ -346,9 +430,9 @@ def push(cfg: AgentConfig, *, home: Path | None = None, everything: bool = False
         res.skipped_lock = True  # the running push will look again before it finishes
         return res
     try:
-        reachable = True if dry_run else _flush_queue(cfg, home, log, res)
+        reachable = True if dry_run else _flush_queue(cfg, home, log, res, lock)
         while True:
-            _push_once(cfg, home, log, res, everything=everything, dry_run=dry_run, reachable=reachable)
+            _push_once(cfg, home, log, res, lock, everything=everything, dry_run=dry_run, reachable=reachable)
             everything = False
             if dry_run or not lock.take_again():
                 break
@@ -360,43 +444,89 @@ def push(cfg: AgentConfig, *, home: Path | None = None, everything: bool = False
     return res
 
 
-def _flush_queue(cfg: AgentConfig, home: Path, log: Log, res: PushResult) -> bool:
-    """Send queued uploads, oldest first. False if the server cannot be reached."""
+def _flush_queue(cfg: AgentConfig, home: Path, log: Log, res: PushResult, lock: Lock) -> bool:
+    """Send queued uploads, oldest first. False if the server cannot take them now (they stay)."""
+    state_path = home / "state.json"
+    state = _load_json(state_path, {})
+    sent: dict[str, str] = state.setdefault("sent", {})
+    excluded = {x.lower() for x in cfg.exclude_projects}
+    changed, ok = False, True
     for f in Queue(home).files():
+        lock.heartbeat()
         try:
-            out = send_payload(cfg, f.read_bytes())
+            convs = json.loads(gzip.decompress(f.read_bytes()))["conversations"]
+        except (OSError, EOFError, ValueError, KeyError, TypeError):
+            log(f"queued upload {f.name} is damaged; dropping it, and looking at every session next time")
+            f.unlink(missing_ok=True)
+            state["rescan"] = changed = True
+            continue
+        keep = [c for c in convs if isinstance(c, dict) and not _excluded(c, excluded)]
+        if len(keep) < len(convs):
+            # exclude_projects changed since they were queued: the current setting wins.
+            log(f"{len(convs) - len(keep)} queued sessions are in excluded projects; not sending them")
+            for c in convs:
+                if c not in keep:
+                    sent.pop(_ref(c), None)
+            changed = True
+            if not keep:
+                f.unlink(missing_ok=True)
+                continue
+        try:
+            out = send_payload(cfg, _encode(keep))
         except ConnectionError as e:
-            res.error = str(e)
-            return False
+            res.error, ok = str(e), False
+            break
         except ServerError as e:
             if e.status in (401, 403):
-                res.error = f"the server refused the token ({e}); queued uploads are kept"
+                res.error, ok = f"the server refused the token ({e}); queued uploads are kept", False
                 log(res.error)
-                return False
-            log(f"queued upload {f.name} refused ({e}); dropping it")
+                break
+            if _transient(e.status):
+                res.error, ok = f"the server could not take uploads now ({e}); queued uploads are kept", False
+                log(res.error)
+                break
+            # Refused for good: forget these were sent, so the next push builds them afresh.
+            log(f"queued upload {f.name} refused ({e}); its sessions will be sent again from the files")
+            for c in keep:
+                sent.pop(_ref(c), None)
+            state["rescan"] = changed = True
             f.unlink(missing_ok=True)
             continue
         res.flushed += out.get("accepted", 0) + out.get("unchanged", 0)
         f.unlink(missing_ok=True)
-    return True
+    if changed:
+        _save_json(state_path, state)
+    return ok
 
 
-def _push_once(cfg: AgentConfig, home: Path, log: Log, res: PushResult, *, everything: bool,
+def _push_once(cfg: AgentConfig, home: Path, log: Log, res: PushResult, lock: Lock, *, everything: bool,
                dry_run: bool, reachable: bool) -> None:
     state_path = home / "state.json"
     state = _load_json(state_path, {})
     sent: dict[str, str] = state.get("sent", {})
+    destination = cfg.url.rstrip("/").lower()
+    if state.get("destination") != destination:
+        # What was sent is per server: a new one gets every session.
+        if sent:
+            log(f"new server {cfg.url}: every session will be sent to it")
+        sent, everything = {}, True
+        state.pop("last_scan", None)
+        state["destination"] = destination
+    if state.pop("rescan", False):
+        everything = True
     started = time.time()
     files = changed_files(cfg.projects, None if everything else state.get("last_scan"))
     excluded = {x.lower() for x in cfg.exclude_projects}
 
     todo = []
-    for f in files:
+    for i, f in enumerate(files):
+        if i % 200 == 0:
+            lock.heartbeat()
         conv = read_session(f)
         if conv is None:
             continue
         res.looked_at += 1
-        if conv.tags and conv.tags[0] in excluded:
+        if (conv.tags[0] if conv.tags else "") in excluded:  # the project, as prepare() sends it
             continue
         fp = fingerprint(conv)
         if sent.get(conv.ref) == fp:
@@ -413,6 +543,7 @@ def _push_once(cfg: AgentConfig, home: Path, log: Log, res: PushResult, *, every
     queue = Queue(home)
     retry = False  # a batch the server refused: look at these files again next time
     for batch in batches(todo):
+        lock.heartbeat()
         gz = _encode([w for _, _, w in batch])
         if reachable:
             try:
@@ -424,6 +555,10 @@ def _push_once(cfg: AgentConfig, home: Path, log: Log, res: PushResult, *, every
                     res.error = f"the server refused the token ({e})"
                     log(res.error)
                     reachable = False  # keep them queued until the token is fixed
+                elif _transient(e.status):
+                    res.error = f"the server could not take uploads now ({e})"
+                    log(res.error)
+                    reachable = False  # queue them; they go first next time
                 else:
                     log(f"upload refused ({e}); will try these sessions again next time")
                     retry = True
@@ -444,7 +579,9 @@ def _push_once(cfg: AgentConfig, home: Path, log: Log, res: PushResult, *, every
             sent[ref] = fp  # the queue delivers it
 
     state.update(sent=sent, last_push=datetime.now(UTC).isoformat(timespec="seconds"))
-    if not retry:
+    if retry:
+        state["rescan"] = True  # the refused files may not change again: look at everything next time
+    else:
         state["last_scan"] = started
     _save_json(state_path, state)
 

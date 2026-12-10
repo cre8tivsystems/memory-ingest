@@ -305,6 +305,7 @@ def cmd_agent(args) -> int:
 
     if args.action == "setup":
         cfg = agent.load_config()
+        previous = cfg.url
         cfg.url = (args.url or cfg.url).rstrip("/")
         cfg.token = args.token or cfg.token
         if args.projects:
@@ -327,6 +328,8 @@ def cmd_agent(args) -> int:
             return 1
         path = agent.save_config(cfg)
         print(f"connected: the server knows this computer as {who.get('device')!r}; settings saved to {path}")
+        if previous and previous.lower() != cfg.url.lower():
+            print(f"this is a different server from before ({previous}): the next push sends it every session")
         if not args.no_hook:
             try:
                 what = agent.install_hook()

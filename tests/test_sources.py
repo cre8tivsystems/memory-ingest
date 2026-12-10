@@ -143,16 +143,40 @@ def test_claude_export_with_claude_code_cloud(tmp_path):
                 "created_at": "2026-11-26T11:00:05Z",
                 "role": "assistant",
                 "part": 1,
-                "parts": 2,
-                "content": [{"type": "text", "text": "Thursday it "}],
+                "parts": 3,
+                "content": [{"type": "text", "text": "Thursday it"}],
             },
             {
                 "session_id": "cs2",
                 "created_at": "2026-11-26T11:00:05Z",
                 "role": "assistant",
                 "part": 2,
-                "parts": 2,
+                "parts": 3,
+                "content": [{"type": "text", "text": " "}],  # only a space: still part of the text
+            },
+            {
+                "session_id": "cs2",
+                "created_at": "2026-11-26T11:00:05Z",
+                "role": "assistant",
+                "part": 3,
+                "parts": 3,
                 "content": [{"type": "text", "text": "is."}],
+            },
+            {
+                "session_id": "cs3",  # boilerplate as a whole
+                "created_at": "2026-11-26T12:00:00Z",
+                "role": "user",
+                "part": 1,
+                "parts": 2,
+                "content": [{"type": "text", "text": "Base directory for "}],
+            },
+            {
+                "session_id": "cs3",
+                "created_at": "2026-11-26T12:00:00Z",
+                "role": "user",
+                "part": 2,
+                "parts": 2,
+                "content": [{"type": "text", "text": "this skill: /x"}],
             },
         ],
     )
