@@ -552,19 +552,33 @@ def create_app(config_path: str | None = None, *,
         finally:
             st.close()
 
+    def device_from(request: Request):
+        auth = request.headers.get("authorization", "")
+        st = store()
+        try:
+            return st.device_for_token(auth[7:].strip() if auth.lower().startswith("bearer ") else "")
+        finally:
+            st.close()
+
+    def bad_token() -> JSONResponse:
+        return JSONResponse({"detail": "unknown or revoked device token"}, status_code=401,
+                            headers={"WWW-Authenticate": "Bearer"})
+
+    @app.get(UPLOAD_PATH + "ping")
+    def ingest_ping(request: Request):
+        """For `memory-ingest agent setup`: is this the server, and is the token good?"""
+        device = device_from(request)
+        if device is None:
+            return bad_token()
+        return {"device": device["name"], "server": "memory-ingest", "version": __version__}
+
     @app.post(UPLOAD_PATH + "conversations")
     async def upload(request: Request):
         """Receive conversations from `memory-ingest push`. Bearer device token; JSON body
         {"conversations": [...]} in the exchange format, optionally gzip-compressed."""
-        auth = request.headers.get("authorization", "")
-        st = store()
-        try:
-            device = st.device_for_token(auth[7:].strip() if auth.lower().startswith("bearer ") else "")
-        finally:
-            st.close()
+        device = device_from(request)
         if device is None:
-            return JSONResponse({"detail": "unknown or revoked device token"}, status_code=401,
-                                headers={"WWW-Authenticate": "Bearer"})
+            return bad_token()
         if int(request.headers.get("content-length") or 0) > MAX_UPLOAD_BYTES:
             return JSONResponse({"detail": "upload too large; send fewer conversations at once"}, status_code=413)
         buf = bytearray()  # grows in place; `bytes +=` would copy the whole body for every chunk

@@ -1,3 +1,5 @@
+import json
+
 from memory_ingest.sources import ChatGPTExport, ClaudeCodeSessions, ClaudeExport, open_source
 
 from .conftest import FIXTURES
@@ -28,18 +30,18 @@ def test_claude_export_notes_are_clean_and_labelled():
     contents = list(by_content)
 
     assert "Name: Alex Rivera (Context: Who Alex is)" in contents
-    assert "Lives in Portland (Context: Who Alex is)" in contents          # server stamp removed
+    assert "Lives in Portland (Context: Who Alex is)" in contents  # server stamp removed
     assert "Runs Home Assistant in Docker (Context: Home lab overview)" in contents  # (for=code) removed
     assert "Sam helps with the home-lab (Context: Sam, Alex's brother)" in contents  # [[link]] unwrapped
-    assert not any("sk-" in c for c in contents)                           # credential dropped
-    assert not any("prose line" in c for c in contents)                     # only bullets
+    assert not any("sk-" in c for c in contents)  # credential dropped
+    assert not any("prose line" in c for c in contents)  # only bullets
 
     overview = by_content["Runs Home Assistant in Docker (Context: Home lab overview)"]
-    assert "home-lab" in overview.tags and "overview" not in overview.tags   # project name, not file name
+    assert "home-lab" in overview.tags and "overview" not in overview.tags  # project name, not file name
     assert by_content["Sam helps with the home-lab (Context: Sam, Alex's brother)"].memory_type == "person"
 
     assert "Work context: Alex is a platform engineer at Example Corp." in contents
-    assert "Preferences: Prefers concise answers" in contents               # one note per bullet
+    assert "Preferences: Prefers concise answers" in contents  # one note per bullet
     assert "Preferences: Uses Linux on the desktop" in contents
     assert "Home Lab — Purpose & context: Alex runs a home lab with a QNAP NAS." in contents
     assert len({n.key for n in notes}) == len(notes)
@@ -51,8 +53,12 @@ def test_chatgpt_follows_the_final_branch_only():
     c = convs[0]
     assert c.id == "g-1" and c.title == "Bakery name"
     texts = [m.text for m in c.messages]
-    assert texts == ["What's a good name for my bakery?", "How about Rise & Shine?",
-                     "I'll call it Rise & Shine. It opens in May.", "Great choice!"]
+    assert texts == [
+        "What's a good name for my bakery?",
+        "How about Rise & Shine?",
+        "I'll call it Rise & Shine. It opens in May.",
+        "Great choice!",
+    ]
     assert c.created_at.startswith("2023-11-14")
 
 
@@ -68,3 +74,119 @@ def test_claude_code_keeps_typed_text_only():
         "That fixed it, thanks.",
     ]
     assert c.created_at == "2025-06-01T12:00:05Z" and c.updated_at == "2025-06-01T12:05:00Z"
+
+
+def test_claude_export_with_claude_code_cloud(tmp_path):
+    import shutil
+
+    root = tmp_path / "export"
+    shutil.copytree(FIXTURES / "claude_export", root)
+    cloud = root / "claude_code_cloud-000" / "claude_code_cloud"
+    (cloud / "channels").mkdir(parents=True)
+
+    def write(name, rows):
+        (cloud / name).write_text(json.dumps({"claude_code_cloud": rows}))
+
+    write("channels/channels.json", [{"channel_id": "ch1", "content": {"name": "Home Lab"}}])
+
+    def post(i, ts, text=None, account=False, notice=None):
+        return {
+            "message_id": f"m{i}",
+            "channel_id": "ch1",
+            "created_at": ts,
+            "text": text,
+            "notice": notice,
+            "author_account_uuid": "acct" if account else None,
+            "author_agent_id": None if account else "ag",
+        }
+
+    write(
+        "channels/messages.json",
+        [
+            post(1, "2026-11-26T08:00:00Z", "Morning brief: three meetings today."),  # agent only that day...
+            post(2, "2026-11-27T08:00:00Z", "Morning brief again."),  # ...and this one: left out
+            post(3, "2026-11-26T09:00:00Z", "Which NAS should hold the backups?"),
+            post(4, "2026-11-26T09:01:00Z", notice={"text": "", "answers": ["QNAP", "nightly"], "root": "m3"}),
+            post(5, "2026-11-26T09:02:00Z", "I'm moving the backups to the QNAP.", account=True),
+            post(6, "2026-11-26T09:03:00Z", notice={"text": "Routine finished"}),
+        ],
+    )
+    write(
+        "channel_session_transcripts.json",
+        [
+            {
+                "session_id": "cs1",
+                "created_at": "2026-11-26T10:00:00Z",
+                "role": "user",
+                "part": 1,
+                "parts": 1,
+                "content": [{"type": "text", "text": "Base directory for this skill: /x"}],
+            },
+            {
+                "session_id": "cs1",
+                "created_at": "2026-11-26T10:00:01Z",
+                "role": "assistant",
+                "part": 1,
+                "parts": 1,
+                "content": [{"type": "tool_use", "name": "post_message"}],
+            },
+            {
+                "session_id": "cs2",
+                "created_at": "2026-11-26T11:00:00Z",
+                "role": "user",
+                "part": 1,
+                "parts": 1,
+                "content": [{"type": "text", "text": "Use Thursday for deploys."}],
+            },
+            {
+                "session_id": "cs2",
+                "created_at": "2026-11-26T11:00:05Z",
+                "role": "assistant",
+                "part": 1,
+                "parts": 2,
+                "content": [{"type": "text", "text": "Thursday it "}],
+            },
+            {
+                "session_id": "cs2",
+                "created_at": "2026-11-26T11:00:05Z",
+                "role": "assistant",
+                "part": 2,
+                "parts": 2,
+                "content": [{"type": "text", "text": "is."}],
+            },
+        ],
+    )
+    write(
+        "channel_memory_files.json",
+        [
+            {
+                "channel": "ch1",
+                "path": "/MEMORY.md",
+                "updated_at": "2026-11-28T00:00:00Z",
+                "content": "# Memory\n\n## Home lab\n- Backups run nightly to the QNAP\n"
+                "- [stated] Prefers Tailscale for remote access\n",
+            }
+        ],
+    )
+
+    src = open_source(root)
+    assert src.name == "claude-export"
+    cloud_convs = [c for c in src.conversations() if c.source == "claude-code-cloud"]
+    day, session = cloud_convs
+    assert day.title == "Claude Code channel #Home Lab, 2026-11-26" and day.tags == ["home-lab"]
+    assert [(m.role, m.text) for m in day.messages] == [
+        ("assistant", "Morning brief: three meetings today."),
+        ("assistant", "Which NAS should hold the backups?"),
+        ("user", "My answer: QNAP; nightly"),
+        ("user", "I'm moving the backups to the QNAP."),
+    ]
+    assert session.id == "session-cs2" and [m.text for m in session.messages] == [
+        "Use Thursday for deploys.",
+        "Thursday it is.",
+    ]
+    notes = [n.candidate for n in src.notes() if "claude-code-cloud" in n.candidate.tags]
+    assert [n.content for n in notes] == [
+        "Home lab: Backups run nightly to the QNAP",
+        "Home lab: Prefers Tailscale for remote access",
+    ]
+    assert notes[0].date == "2026-11-28" and "home-lab" in notes[0].tags

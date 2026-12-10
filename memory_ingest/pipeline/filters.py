@@ -40,3 +40,23 @@ def _has_card_number(text: str) -> bool:
 
 def contains_secret(text: str) -> bool:
     return any(p.search(text) for p in SECRET_PATTERNS) or _has_card_number(text)
+
+
+_PRIVATE_KEY_BLOCK = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S)
+REDACTED = "[redacted]"
+
+
+def redact(text: str) -> str:
+    """Replace anything that looks like a credential or a card number with [redacted]. Used
+    before conversation text leaves the computer (memory-ingest push)."""
+    text = _PRIVATE_KEY_BLOCK.sub(REDACTED, text)
+    for p in SECRET_PATTERNS:
+        text = p.sub(REDACTED, text)
+
+    def card(m: re.Match) -> str:
+        digits = re.sub(r"\D", "", m.group())
+        if not (13 <= len(digits) <= 19 and _luhn_ok(digits)):
+            return m.group()
+        return REDACTED + m.group()[len(m.group().rstrip(" -")):]  # keep the separator after it
+
+    return _DIGIT_RUN.sub(card, text)
